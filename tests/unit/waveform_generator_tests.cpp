@@ -1,10 +1,11 @@
 #include "Decoders/WavDecoder.h"
 #include "Render/WaveformBitmapRenderer.h"
 #include "Waveform/WaveformGenerator.h"
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <gtest/gtest.h>
+#include "TestCase.h"
 #include <limits>
 #include <vector>
 
@@ -250,6 +251,42 @@ TEST(WaveformGenerator, GeneratesRequestedPointCount) {
   EXPECT_EQ(wf.points.size(), 100u);
 }
 
+TEST(WaveformGenerator, KeepsExactSampleBoundariesForEvenAndUnevenRatios) {
+  for (unsigned frames = 1; frames <= 20; ++frames) {
+    std::vector<float> samples(frames);
+    for (unsigned i = 0; i < frames; ++i) samples[i] = static_cast<float>(i + 1) / frames;
+    for (unsigned points = 1; points <= 30; ++points) {
+      SCOPED_TRACE(frames << " frames, " << points << " points");
+      const auto waveform = wpv::audio::WaveformGenerator::FromMonoSamples(samples, points);
+      ASSERT_EQ(waveform.points.size(), points);
+      for (unsigned i = 0; i < points; ++i) {
+        const auto first = points > frames ? i * frames / points : (i * frames + points - 1) / points;
+        const auto last = points > frames ? first : ((i + 1) * frames - 1) / points;
+        EXPECT_FLOAT_EQ(waveform.points[i].min, samples[first]);
+        EXPECT_FLOAT_EQ(waveform.points[i].max, samples[last]);
+      }
+    }
+  }
+}
+
+TEST(WaveformGenerator, NormalizesOutOfRangeAndNonFiniteSamples) {
+  const std::vector<float> samples{-2.0f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), 2.0f};
+  const auto waveform = wpv::audio::WaveformGenerator::FromMonoSamples(samples, 4);
+  ASSERT_EQ(waveform.points.size(), 4u);
+  EXPECT_FLOAT_EQ(waveform.points[0].min, -1.0f);
+  EXPECT_FLOAT_EQ(waveform.points[1].min, 0.0f);
+  EXPECT_FLOAT_EQ(waveform.points[1].max, 0.0f);
+  EXPECT_FLOAT_EQ(waveform.points[2].max, 0.0f);
+  EXPECT_FLOAT_EQ(waveform.points[3].max, 1.0f);
+}
+
+TEST(WaveformGenerator, BoundsOutputAllocation) {
+  const std::vector<float> samples{0.25f};
+  EXPECT_TRUE(wpv::audio::WaveformGenerator::FromMonoSamples(samples, 0).points.empty());
+  EXPECT_TRUE(wpv::audio::WaveformGenerator::FromMonoSamples({}, 10).points.empty());
+  EXPECT_TRUE(wpv::audio::WaveformGenerator::FromMonoSamples(samples, std::numeric_limits<unsigned>::max()).points.empty());
+}
+
 TEST(WavDecoder, ReadsPcm16Metadata) {
   const auto path = writeTestWav({-32768, 0, 32767, 0});
   const auto metadata = wpv::audio::WavDecoder{}.ReadMetadata(path);
@@ -430,6 +467,59 @@ TEST(WaveformBitmapRenderer, RendersRgbBuffer) {
   EXPECT_EQ(bitmap.value().pixels[centerOffset + 0], 0u);
   EXPECT_EQ(bitmap.value().pixels[centerOffset + 1], 120u);
   EXPECT_EQ(bitmap.value().pixels[centerOffset + 2], 212u);
+}
+
+TEST(WaveformBitmapRenderer, KeepsPeaksBetweenColumnsAndAtEndOfClip) {
+  using Renderer = wpv::audio::WaveformBitmapRenderer;
+  const wpv::audio::WaveformData waveform{1, {{0, 0}, {0, 0}, {0, 1}, {0, 0}, {-1, 0}}};
+  const auto left = Renderer::Column(waveform, 0, 2);
+  const auto right = Renderer::Column(waveform, 1, 2);
+  EXPECT_FLOAT_EQ(left.min, 0.0f);
+  EXPECT_FLOAT_EQ(left.max, 1.0f);
+  EXPECT_FLOAT_EQ(right.min, -1.0f);
+  EXPECT_FLOAT_EQ(right.max, 0.0f);
+
+  const auto bitmap = Renderer::RenderToRgb(waveform, {2, 5});
+  ASSERT_TRUE(bitmap) << bitmap.error();
+  const auto& pixels = bitmap.value().pixels;
+  EXPECT_EQ(pixels[0], 0u);
+  EXPECT_EQ(pixels[3], 248u);
+  EXPECT_EQ(pixels[24], 248u);
+  EXPECT_EQ(pixels[27], 0u);
+}
+
+TEST(WaveformBitmapRenderer, NormalizesInvalidExtremaAndHandlesEmptyColumns) {
+  using Renderer = wpv::audio::WaveformBitmapRenderer;
+  const wpv::audio::WaveformData waveform{1, {
+      {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()},
+      {4.0f, -2.0f}}};
+  EXPECT_FLOAT_EQ(Renderer::Column(waveform, 0, 5).min, 0.0f);
+  EXPECT_FLOAT_EQ(Renderer::Column(waveform, 2, 5).max, 0.0f);
+  EXPECT_FLOAT_EQ(Renderer::Column(waveform, 3, 5).min, -1.0f);
+  EXPECT_FLOAT_EQ(Renderer::Column(waveform, 4, 5).max, 1.0f);
+  EXPECT_FLOAT_EQ(Renderer::Column(waveform, 5, 5).max, 0.0f);
+  EXPECT_FLOAT_EQ(Renderer::Column(waveform, 0, 0).min, 0.0f);
+  EXPECT_FLOAT_EQ(Renderer::Column({}, 0, 1).max, 0.0f);
+  const auto bitmap = Renderer::RenderToRgb(waveform, {2, 1});
+  ASSERT_TRUE(bitmap) << bitmap.error();
+  EXPECT_EQ(bitmap.value().pixels.size(), 6u);
+}
+
+TEST(WaveformBitmapRenderer, WritesBottomUpPaddedBgrRows) {
+  const wpv::audio::WaveformData waveform{1, {{1, 1}, {-1, -1}, {0, 0}}};
+  const auto path = std::filesystem::temp_directory_path() / "wpv-unit-test-padded-waveform.bmp";
+  const auto result = wpv::audio::WaveformBitmapRenderer::WriteBmp(path, waveform, {3, 3});
+  ASSERT_TRUE(result) << result.error();
+  ASSERT_EQ(std::filesystem::file_size(path), 54u + 3u * 12u);
+  std::ifstream in(path, std::ios::binary);
+  in.seekg(54);
+  std::array<unsigned char, 36> pixels{};
+  ASSERT_TRUE(in.read(reinterpret_cast<char*>(pixels.data()), pixels.size()));
+  const std::array<unsigned char, 36> expected{
+      248, 248, 248, 212, 120,   0, 248, 248, 248, 0, 0, 0,
+      190, 190, 190, 190, 190, 190, 212, 120,   0, 0, 0, 0,
+      212, 120,   0, 248, 248, 248, 248, 248, 248, 0, 0, 0};
+  EXPECT_EQ(pixels, expected);
 }
 
 TEST(WaveformBitmapRenderer, RejectsInvalidDimensions) {

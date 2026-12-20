@@ -4,6 +4,8 @@
 #include <filesystem>
 #include <shobjidl.h>
 #include <thumbcache.h>
+#include <vector>
+#include <wrl/client.h>
 
 namespace wpv::shell {
 
@@ -26,8 +28,9 @@ public:
 private:
   std::atomic<ULONG> refCount_{1};
   std::filesystem::path filePath_;
+  Microsoft::WRL::ComPtr<IStream> stream_;
+  std::vector<unsigned char> sequentialBytes_;
   bool initialized_ = false;
-  bool deleteFileOnDestroy_ = false;
 };
 
 } // namespace wpv::shell

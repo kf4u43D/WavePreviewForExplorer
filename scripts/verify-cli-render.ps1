@@ -22,17 +22,22 @@ $cmdPath = Join-Path $outDir "compile.cmd"
 $wavPath = Join-Path $outDir "verify-input-pcm16.wav"
 $wavPcm32Path = Join-Path $outDir "verify-input-pcm32.wav"
 $wavFloat32Path = Join-Path $outDir "verify-input-float32.wav"
+$wavFloat64Path = Join-Path $outDir "verify-input-float64.wav"
 $bmpPath = Join-Path $outDir "verify-waveform.bmp"
 
-if (!(Test-Path $vsDevCmd)) {
-  throw "VsDevCmd.bat not found at $vsDevCmd. Install Visual Studio 2022 Build Tools with C++ support."
+$activate = ""
+if (Test-Path -LiteralPath $vsDevCmd) {
+  $activate = "call `"$vsDevCmd`" -arch=x64 >nul && "
+} elseif (!(Get-Command cl.exe -ErrorAction SilentlyContinue) -or !(Get-Command dumpbin.exe -ErrorAction SilentlyContinue)) {
+  throw "Use an x64 Developer PowerShell with MSVC and the Windows SDK installed."
 }
 
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
 $compileCommand = @"
 @echo off
-call "$vsDevCmd" -arch=x64 >nul
+${activate}set "CL=/utf-8 /sdl /guard:cf"
+if errorlevel 1 exit /b %errorlevel%
 cl /nologo /std:c++20 /EHsc ^
   /I "$repoRoot\src\Cache" ^
   /I "$repoRoot\src\AudioEngine" ^
@@ -50,7 +55,6 @@ cl /nologo /std:c++20 /EHsc /DUNICODE /D_UNICODE /DNOMINMAX ^
   /I "$repoRoot\src\ShellExtension" ^
   "$repoRoot\tools\thumbnail-smoke-cli\main.cpp" ^
   "$repoRoot\src\ShellExtension\ComModule.cpp" ^
-  "$repoRoot\src\ShellExtension\ShellStreamUtils.cpp" ^
   "$repoRoot\src\ShellExtension\ThumbnailProvider\BitmapConversion.cpp" ^
   "$repoRoot\src\ShellExtension\ThumbnailProvider\ThumbnailProvider.cpp" ^
   "$repoRoot\src\Cache\WaveformStore\WaveformStore.cpp" ^
@@ -58,7 +62,7 @@ cl /nologo /std:c++20 /EHsc /DUNICODE /D_UNICODE /DNOMINMAX ^
   "$repoRoot\src\AudioEngine\Render\WaveformBitmapRenderer.cpp" ^
   /Fo"$outDir\\" ^
   /Fe:"$thumbnailExePath" ^
-  /link gdi32.lib ole32.lib shell32.lib
+  /link gdi32.lib ole32.lib shell32.lib shlwapi.lib
 if errorlevel 1 exit /b %errorlevel%
 cl /nologo /std:c++20 /EHsc /DUNICODE /D_UNICODE /DNOMINMAX ^
   /I "$repoRoot\src\Common" ^
@@ -74,22 +78,15 @@ cl /nologo /std:c++20 /EHsc /DUNICODE /D_UNICODE /DNOMINMAX ^
   /I "$repoRoot\src\ShellExtension" ^
   "$repoRoot\tools\preview-smoke-cli\main.cpp" ^
   "$repoRoot\src\ShellExtension\ComModule.cpp" ^
-  "$repoRoot\src\ShellExtension\ShellStreamUtils.cpp" ^
+  "$repoRoot\src\ShellExtension\PreviewHandler\PlaybackSession.cpp" ^
+  "$repoRoot\src\ShellExtension\PreviewHandler\PreviewView.cpp" ^
   "$repoRoot\src\ShellExtension\PreviewHandler\PreviewHandler.cpp" ^
   "$repoRoot\src\Cache\WaveformStore\WaveformStore.cpp" ^
   "$repoRoot\src\AudioEngine\Decoders\WavDecoder.cpp" ^
   "$repoRoot\src\AudioEngine\Render\WaveformBitmapRenderer.cpp" ^
   /Fo"$outDir\\" ^
   /Fe:"$previewExePath" ^
-  /link ole32.lib user32.lib gdi32.lib winmm.lib advapi32.lib shell32.lib
-if errorlevel 1 exit /b %errorlevel%
-cl /nologo /std:c++20 /EHsc /DUNICODE /D_UNICODE /DNOMINMAX ^
-  /I "$repoRoot\src\Cache" ^
-  /I "$repoRoot\src\AudioEngine" ^
-  /I "$repoRoot\src\Common" ^
-  /I "$repoRoot\src\ShellExtension" ^
-  /c "$repoRoot\src\ShellExtension\DllMain.cpp" ^
-  /Fo"$outDir\DllMain.obj"
+  /link comctl32.lib ole32.lib user32.lib gdi32.lib winmm.lib advapi32.lib shell32.lib shlwapi.lib
 if errorlevel 1 exit /b %errorlevel%
 cl /nologo /LD /std:c++20 /EHsc /DUNICODE /D_UNICODE /DNOMINMAX ^
   /I "$repoRoot\src\Cache" ^
@@ -98,7 +95,8 @@ cl /nologo /LD /std:c++20 /EHsc /DUNICODE /D_UNICODE /DNOMINMAX ^
   /I "$repoRoot\src\ShellExtension" ^
   "$repoRoot\src\ShellExtension\DllMain.cpp" ^
   "$repoRoot\src\ShellExtension\ComModule.cpp" ^
-  "$repoRoot\src\ShellExtension\ShellStreamUtils.cpp" ^
+  "$repoRoot\src\ShellExtension\PreviewHandler\PlaybackSession.cpp" ^
+  "$repoRoot\src\ShellExtension\PreviewHandler\PreviewView.cpp" ^
   "$repoRoot\src\ShellExtension\PreviewHandler\PreviewHandler.cpp" ^
   "$repoRoot\src\Cache\WaveformStore\WaveformStore.cpp" ^
   "$repoRoot\src\ShellExtension\ThumbnailProvider\BitmapConversion.cpp" ^
@@ -107,19 +105,19 @@ cl /nologo /LD /std:c++20 /EHsc /DUNICODE /D_UNICODE /DNOMINMAX ^
   "$repoRoot\src\AudioEngine\Render\WaveformBitmapRenderer.cpp" ^
   /Fo"$outDir\\" ^
   /Fe:"$shellDllPath" ^
-  /link /DEF:"$repoRoot\src\ShellExtension\WavePreviewShellExtension.def" ole32.lib user32.lib gdi32.lib winmm.lib advapi32.lib shell32.lib
+  /link /DEF:"$repoRoot\src\ShellExtension\WavePreviewShellExtension.def" comctl32.lib ole32.lib user32.lib gdi32.lib winmm.lib advapi32.lib shell32.lib
 if errorlevel 1 exit /b %errorlevel%
 cl /nologo /std:c++20 /EHsc /DUNICODE /D_UNICODE /DNOMINMAX ^
   "$repoRoot\installer\native\main.cpp" ^
   /Fo"$outDir\\" ^
   /Fe:"$installerExePath" ^
-  /link advapi32.lib shell32.lib ole32.lib user32.lib gdi32.lib comdlg32.lib
+  /link advapi32.lib shell32.lib ole32.lib user32.lib gdi32.lib
 if errorlevel 1 exit /b %errorlevel%
 cl /nologo /std:c++20 /EHsc /DUNICODE /D_UNICODE /DNOMINMAX /DWPV_INSTALLER_GUI_SUBSYSTEM ^
   "$repoRoot\installer\native\main.cpp" ^
   /Fo"$outDir\\" ^
   /Fe:"$installerGuiExePath" ^
-  /link /SUBSYSTEM:WINDOWS advapi32.lib shell32.lib ole32.lib user32.lib gdi32.lib comdlg32.lib
+  /link /SUBSYSTEM:WINDOWS advapi32.lib shell32.lib ole32.lib user32.lib gdi32.lib
 if errorlevel 1 exit /b %errorlevel%
 "@
 
@@ -150,7 +148,7 @@ if (!(Test-Path $installerGuiExePath)) {
   throw "Direct MSVC compile finished but did not produce $installerGuiExePath"
 }
 
-$dumpbinCommand = "call `"$vsDevCmd`" -arch=x64 >nul && dumpbin /nologo /exports `"$shellDllPath`""
+$dumpbinCommand = "${activate}dumpbin /nologo /exports `"$shellDllPath`""
 $exports = & cmd.exe /d /s /c $dumpbinCommand
 foreach ($requiredExport in @("DllGetClassObject", "DllCanUnloadNow", "DllRegisterServer", "DllUnregisterServer")) {
   if (($exports | Select-String -SimpleMatch $requiredExport).Count -eq 0) {
@@ -263,14 +261,13 @@ function Write-TestPcm32Wav([string]$Path) {
   }
 }
 
-function Write-TestFloat32Wav([string]$Path) {
+function Write-TestFloatWav([string]$Path, [UInt16]$bitsPerSample) {
   $sampleRate = [UInt32]44100
   $channels = [UInt16]1
-  $bitsPerSample = [UInt16]32
-  $samples = [Single[]](-1.0, -0.5, 0.0, 0.5, 1.0, 0.0)
+  $samples = [Double[]](-1.0, -0.5, 0.0, 0.5, 1.0, 0.0)
   $blockAlign = [UInt16]($channels * ($bitsPerSample / 8))
   $byteRate = [UInt32]($sampleRate * $blockAlign)
-  $dataBytes = [UInt32]($samples.Length * 4)
+  $dataBytes = [UInt32]($samples.Length * $blockAlign)
 
   $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write)
   try {
@@ -290,7 +287,8 @@ function Write-TestFloat32Wav([string]$Path) {
       $writer.Write([System.Text.Encoding]::ASCII.GetBytes("data"))
       Write-UInt32LE $writer $dataBytes
       foreach ($sample in $samples) {
-        $writer.Write($sample)
+        if ($bitsPerSample -eq 64) { $writer.Write([double]$sample) }
+        else { $writer.Write([single]$sample) }
       }
     } finally {
       $writer.Dispose()
@@ -302,7 +300,8 @@ function Write-TestFloat32Wav([string]$Path) {
 
 Write-TestPcm16Wav $wavPath
 Write-TestPcm32Wav $wavPcm32Path
-Write-TestFloat32Wav $wavFloat32Path
+Write-TestFloatWav $wavFloat32Path 32
+Write-TestFloatWav $wavFloat64Path 64
 if (Test-Path $bmpPath) {
   Remove-Item -LiteralPath $bmpPath -Force
 }
@@ -333,15 +332,24 @@ if ($LASTEXITCODE -ne 0) {
   throw "Preview smoke check failed with exit code $LASTEXITCODE"
 }
 
-foreach ($extraWavPath in @($wavPcm32Path, $wavFloat32Path)) {
+# A window created before asynchronous decoding completes is not a successful preview.
+& $previewExePath $bmpPath
+if ($LASTEXITCODE -ne 1) {
+  throw "Preview smoke check should reject a bitmap as invalid audio."
+}
+
+foreach ($extraWavPath in @($wavPcm32Path, $wavFloat32Path, $wavFloat64Path)) {
   & $exePath $extraWavPath --width 128 --height 64
   if ($LASTEXITCODE -ne 0) {
-    throw "CLI 32-bit WAV check failed for $extraWavPath with exit code $LASTEXITCODE"
+    throw "CLI additional WAV check failed for $extraWavPath with exit code $LASTEXITCODE"
   }
+
+  & $thumbnailExePath $extraWavPath 128
+  if ($LASTEXITCODE -ne 0) { throw "Thumbnail check failed for $extraWavPath" }
 
   & $previewExePath $extraWavPath
   if ($LASTEXITCODE -ne 0) {
-    throw "Preview 32-bit WAV smoke check failed for $extraWavPath with exit code $LASTEXITCODE"
+    throw "Preview additional WAV smoke check failed for $extraWavPath with exit code $LASTEXITCODE"
   }
 }
 

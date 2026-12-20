@@ -1,30 +1,23 @@
 #include "PreviewHandler/PreviewHandler.h"
-#include <cstring>
-#include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
-#include <vector>
-#include <windows.h>
+#include <shlwapi.h>
+#include <wrl/client.h>
 
+namespace wpv::shell {
+// The smoke test is a separate executable. Keep it silent even on hosts
+// where Explorer auto-play is enabled.
+struct PreviewHandlerTestAccess {
+  static void Silence(PreviewHandler& p) { p.autoPlay_ = p.enableAudio_ = false; }
+  static bool Pending(const PreviewHandler& p) { return p.loading_; }
+  static bool Loaded(const PreviewHandler& p) { return p.hasMetadata_ && !p.waveform_.points.empty(); }
+};
+}
 namespace {
 constexpr wchar_t kHostWindowClass[] = L"AudioPreviewPreviewSmokeHost";
 
 void printUsage() {
   std::wcerr << L"Usage: preview-smoke-cli <file.wav>\n";
-}
-
-bool readFileBytes(const std::filesystem::path& path, std::vector<char>& bytes) {
-  std::ifstream in(path, std::ios::binary | std::ios::ate);
-  if (!in) return false;
-  const auto size = in.tellg();
-  if (size < 0) return false;
-  bytes.resize(static_cast<std::size_t>(size));
-  in.seekg(0);
-  if (!bytes.empty()) {
-    in.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-  }
-  return static_cast<bool>(in) || bytes.empty();
 }
 
 LRESULT CALLBACK HostWindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -43,63 +36,37 @@ bool registerHostWindowClass() {
   return atom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
 }
 
-HRESULT runPreviewFilePath(HWND hostWindow, const std::filesystem::path& inputPath) {
-  wpv::shell::PreviewHandler preview;
-  auto hr = preview.Initialize(inputPath.c_str(), STGM_READ);
+HRESULT runPreview(HWND hostWindow, const std::filesystem::path& inputPath, bool fromStream) {
+  using namespace wpv::shell;
+  PreviewHandler preview;
+  HRESULT hr;
+  if (fromStream) {
+    Microsoft::WRL::ComPtr<IStream> stream;
+    hr = SHCreateStreamOnFileW(inputPath.c_str(), STGM_READ | STGM_SHARE_DENY_NONE, &stream);
+    if (FAILED(hr)) return hr;
+    hr = preview.Initialize(stream.Get(), STGM_READ);
+  } else hr = preview.Initialize(inputPath.c_str(), STGM_READ);
   if (FAILED(hr)) return hr;
+  PreviewHandlerTestAccess::Silence(preview);
+  RECT rect{0, 0, 360, 240};
+  if (FAILED(hr = preview.SetWindow(hostWindow, &rect))) return hr;
+  if (FAILED(hr = preview.DoPreview())) return hr;
+  HWND child = nullptr;
+  if (FAILED(hr = preview.GetWindow(&child))) return hr;
 
-  RECT rect{0, 0, 360, 180};
-  hr = preview.SetWindow(hostWindow, &rect);
-  if (FAILED(hr)) return hr;
-  hr = preview.DoPreview();
-  if (FAILED(hr)) return hr;
-
-  HWND previewWindow = nullptr;
-  hr = preview.GetWindow(&previewWindow);
-  if (FAILED(hr) || previewWindow == nullptr) return FAILED(hr) ? hr : E_FAIL;
-  UpdateWindow(previewWindow);
-  return preview.Unload();
-}
-
-HRESULT runPreviewStream(HWND hostWindow, const std::filesystem::path& inputPath) {
-  std::vector<char> inputBytes;
-  if (!readFileBytes(inputPath, inputBytes)) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
-
-  HGLOBAL global = GlobalAlloc(GMEM_MOVEABLE, inputBytes.size());
-  if (global == nullptr) return E_OUTOFMEMORY;
-
-  void* globalData = GlobalLock(global);
-  if (globalData == nullptr) {
-    GlobalFree(global);
-    return HRESULT_FROM_WIN32(GetLastError());
+  // Allow the STA to service marshaled IStream requests and the result timer.
+  const auto deadline = GetTickCount64() + 15000;
+  while (PreviewHandlerTestAccess::Pending(preview)) {
+    if (GetTickCount64() >= deadline) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    MSG message{};
+    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+      TranslateMessage(&message);
+      DispatchMessageW(&message);
+    }
+    if (PreviewHandlerTestAccess::Pending(preview)) MsgWaitForMultipleObjects(0, nullptr, FALSE, 30, QS_ALLINPUT);
   }
-  if (!inputBytes.empty()) {
-    std::memcpy(globalData, inputBytes.data(), inputBytes.size());
-  }
-  GlobalUnlock(global);
-
-  IStream* stream = nullptr;
-  auto hr = CreateStreamOnHGlobal(global, TRUE, &stream);
-  if (FAILED(hr)) {
-    GlobalFree(global);
-    return hr;
-  }
-
-  wpv::shell::PreviewHandler preview;
-  hr = preview.Initialize(stream, STGM_READ);
-  stream->Release();
-  if (FAILED(hr)) return hr;
-
-  RECT rect{0, 0, 360, 180};
-  hr = preview.SetWindow(hostWindow, &rect);
-  if (FAILED(hr)) return hr;
-  hr = preview.DoPreview();
-  if (FAILED(hr)) return hr;
-
-  HWND previewWindow = nullptr;
-  hr = preview.GetWindow(&previewWindow);
-  if (FAILED(hr) || previewWindow == nullptr) return FAILED(hr) ? hr : E_FAIL;
-  UpdateWindow(previewWindow);
+  if (!PreviewHandlerTestAccess::Loaded(preview)) return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+  UpdateWindow(child);
   return preview.Unload();
 }
 
@@ -141,14 +108,14 @@ int wmain(int argc, wchar_t** argv) {
   }
 
   const std::filesystem::path inputPath = argv[1];
-  auto hr = runPreviewFilePath(hostWindow, inputPath);
+  auto hr = runPreview(hostWindow, inputPath, false);
   if (FAILED(hr)) {
     DestroyWindow(hostWindow);
     printHr("Preview file path", hr);
     return 1;
   }
 
-  hr = runPreviewStream(hostWindow, inputPath);
+  hr = runPreview(hostWindow, inputPath, true);
   if (FAILED(hr)) {
     DestroyWindow(hostWindow);
     printHr("Preview stream", hr);

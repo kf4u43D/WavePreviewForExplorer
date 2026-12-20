@@ -71,6 +71,18 @@ Copy-Item -LiteralPath $installerGuiPath -Destination (Join-Path $outputPathFull
 $readme = @"
 AudioPreview for Explorer installer package
 
+Windows x64. Requires the Microsoft Visual C++ x64 runtime.
+Supported WAV/WAVE audio: PCM 8, 16, 24 and 32-bit, IEEE float 32 and 64-bit.
+Space toggles playback when enabled. Escape cancels preparation or stops playback.
+For playback, select a WAV and open File Explorer's Preview pane (Alt+P).
+The Details pane only displays a static thumbnail, even after restarting Explorer.
+The preview follows Windows app colors. No theme setting is required.
+For old white backgrounds or misaligned thumbnails, install the update with
+Restart Explorer enabled, then click "Refresh thumbnails..." and select the
+affected local folder. Subfolders are optional. Audio files stay unchanged.
+Optional: "Use general columns for music folders" keeps general-purpose columns
+in the Music template. Explorer can still use previously saved folder layouts.
+
 Graphical installer:
   .\AudioPreviewInstallerGui.exe
   .\AudioPreviewInstaller.exe
@@ -84,10 +96,15 @@ Install with preview options:
 Change options after install:
   .\AudioPreviewInstaller.exe configure --autoplay on
   .\AudioPreviewInstaller.exe configure --autoplay off
+  .\AudioPreviewInstaller.exe configure --music-columns on
+  .\AudioPreviewInstaller.exe configure --music-columns off
   .\AudioPreviewInstaller.exe configure --reset-options
 
 Check status:
   .\AudioPreviewInstaller.exe status
+
+Refresh cached WAV thumbnails in a local folder (omit --recursive for one folder):
+  .\AudioPreviewInstaller.exe refresh-thumbnails "D:\Audio\Samples" --recursive
 
 Uninstall:
   .\AudioPreviewInstaller.exe uninstall --restart-explorer

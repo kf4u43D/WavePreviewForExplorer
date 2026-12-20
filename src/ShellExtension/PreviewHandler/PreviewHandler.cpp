@@ -1,23 +1,18 @@
 #include "PreviewHandler.h"
 #include "ComModule.h"
-#include "Decoders/WavDecoder.h"
-#include "WaveformStore/WaveformStore.h"
-#include "ShellLogging.h"
 #include "ShellCacheUtils.h"
+#include "WaveformStore/WaveformStore.h"
+#include "StreamSource.h"
 #include <algorithm>
-#include <array>
-#include <cstring>
-#include <iomanip>
-#include <limits>
-#include <mutex>
 #include <chrono>
+#include <commctrl.h>
+#include <condition_variable>
+#include <mutex>
 #include <semaphore>
-#include <optional>
-#include <sstream>
+#include <set>
 #include <stop_token>
 #include <utility>
-#include <mmsystem.h>
-#include <windowsx.h>
+#include "PlaybackSession.h"
 #include <wrl/client.h>
 
 namespace wpv::shell {
@@ -26,14 +21,12 @@ namespace wpv::shell {
 struct PreviewWork {
   std::stop_source cancellation;
   std::filesystem::path path;
-  std::vector<unsigned char> sourceBytes;
-  std::mutex mutex;
-  bool ready = false;
+  std::shared_ptr<std::vector<unsigned char>> bufferedStream;
+  std::atomic<bool> ready{false};
   bool success = false;
-  bool audioResult = false;
   audio::AudioMetadata metadata;
-  audio::RgbBitmap bitmap;
-  std::vector<unsigned char> playback;
+  audio::WaveformData waveform;
+  std::shared_ptr<const audio::Pcm16Audio> playback;
   std::wstring name;
   std::string error;
 };
@@ -41,14 +34,47 @@ namespace {
 constexpr wchar_t kPreviewWindowClass[] = L"AudioPreviewPreviewWindow";
 constexpr wchar_t kPreviewSettingsKey[] = L"Software\\AudioPreviewForExplorer\\Preview";
 constexpr wchar_t kLegacyPreviewSettingsKey[] = L"Software\\WavePreviewForExplorer\\Preview";
-constexpr std::uint64_t kMaxPreviewStreamBytes = 256ull * 1024ull * 1024ull;
+constexpr unsigned kPreviewPoints = 768;
 constexpr UINT_PTR kPlaybackTimerId = 1;
 constexpr UINT_PTR kLoadTimerId = 2;
+constexpr ULONGLONG kLoadTimeoutMs = 30000;
+constexpr ULONGLONG kDeviceTimeoutMs = 8000;
 std::mutex windowClassMutex;
 unsigned windowClassUsers = 0;
 bool windowClassRegistered = false;
 std::counting_semaphore<2> decodeSlots(2);
-std::timed_mutex streamReadMutex;
+// Only serialize cursors belonging to the same COM object in the worker MTA.
+// A stuck provider must not monopolize all stream previews.
+std::mutex cursorMutex;
+std::condition_variable_any cursorAvailable;
+std::set<IUnknown*> activeCursors;
+
+struct CursorLease {
+  Microsoft::WRL::ComPtr<IUnknown> identity;
+  bool acquired = false;
+  bool acquire(IStream* stream, std::stop_token stop) {
+    if (FAILED(stream->QueryInterface(IID_PPV_ARGS(&identity)))) return false;
+    std::unique_lock lock(cursorMutex);
+    if (!cursorAvailable.wait(lock, stop, [&] { return !activeCursors.contains(identity.Get()); })) return false;
+    activeCursors.insert(identity.Get());
+    acquired = true;
+    return true;
+  }
+  ~CursorLease() {
+    if (acquired) {
+      { std::lock_guard lock(cursorMutex); activeCursors.erase(identity.Get()); }
+      cursorAvailable.notify_all();
+    }
+  }
+};
+
+LONG extent(LONG start, LONG end) noexcept {
+  return static_cast<LONG>(std::clamp<long long>(static_cast<long long>(end) - start, 1, 32767));
+}
+HRESULT lastFailure() noexcept {
+  const auto error = GetLastError();
+  return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+}
 
 std::wstring widenAscii(const std::string& text) { return {text.begin(), text.end()}; }
 std::wstring displayNameFromPath(const std::filesystem::path& path) {
@@ -73,60 +99,70 @@ HMODULE previewModule() noexcept {
                     reinterpret_cast<LPCWSTR>(&previewModule), &module);
   return module;
 }
-bool readStream(IStream* stream, PreviewWork& work) {
+template<class Source>
+bool decode(Source& source, bool audioOnly, PreviewWork& work) {
   const auto stop = work.cancellation.get_token();
+  audio::WavDecoder decoder;
+  if (audioOnly) {
+    auto pcm = decoder.ReadPcm16(source, stop);
+    if (!pcm) { work.error = pcm.error(); return false; }
+    if (pcm.value().samples.empty()) { work.error = "No audio samples"; return false; }
+    work.playback = std::make_shared<audio::Pcm16Audio>(std::move(pcm.value()));
+    return true;
+  }
+  auto metadata = decoder.ReadMetadata(source, stop);
+  if (!metadata) { work.error = metadata.error(); return false; }
+  work.metadata = std::move(metadata.value());
+  if (!work.metadata.frameCount) { work.error = "This file contains no samples."; return false; }
   if (stop.stop_requested()) return false;
-  STATSTG stat{};
-  if (SUCCEEDED(stream->Stat(&stat, STATFLAG_DEFAULT))) {
-    if (stat.pwcsName) {
-      std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> name(stat.pwcsName, CoTaskMemFree);
-      work.name = displayNameFromPath(name.get());
+  cache::WaveformStore store(work.path.empty() ? std::filesystem::path{} : WaveformCacheDirectory());
+  if (!work.path.empty()) {
+    if (auto cached = store.Load(work.path, kPreviewPoints); cached && !cached->points.empty()) {
+      work.waveform = std::move(*cached);
+      return true;
     }
-    if (stat.cbSize.QuadPart > kMaxPreviewStreamBytes) {
+  }
+  auto waveform = decoder.ReadWaveformPreview(source, kPreviewPoints, stop);
+  if (!waveform) { work.error = waveform.error(); return false; }
+  if (stop.stop_requested()) return false;
+  work.waveform = std::move(waveform.value());
+  if (!work.path.empty()) store.Save(work.path, kPreviewPoints, work.waveform);
+  return true;
+}
+
+bool decodeStream(IStream* stream, bool audioOnly, PreviewWork& work) {
+  const auto stop = work.cancellation.get_token();
+  STATSTG stat{};
+  const bool haveStat = SUCCEEDED(stream->Stat(&stat, STATFLAG_DEFAULT));
+  if (haveStat) {
+    std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> name(stat.pwcsName, CoTaskMemFree);
+    if (name) work.name = displayNameFromPath(name.get());
+    if (stat.cbSize.QuadPart > kMaxStreamBytes) {
       work.error = "Audio stream exceeds the 256 MiB preview limit";
       return false;
     }
   }
-  LARGE_INTEGER zero{};
-  if (FAILED(stream->Seek(zero, STREAM_SEEK_SET, nullptr))) {
+  if (stop.stop_requested()) return false;
+  const auto seek = stream->Seek({}, STREAM_SEEK_SET, nullptr);
+  if (haveStat && stat.cbSize.QuadPart && SUCCEEDED(seek)) {
+    StreamSource source(*stream, stat.cbSize.QuadPart, stop);
+    return decode(source, audioOnly, work);
+  }
+  // Forward-only streams need a replay buffer for the deferred conversion.
+  if (FAILED(seek) && seek != STG_E_INVALIDFUNCTION && seek != E_NOTIMPL) {
     work.error = "Cannot seek to the start of the audio stream";
     return false;
   }
-  std::array<unsigned char, 64 * 1024> buffer{};
-  while (!stop.stop_requested()) {
-    ULONG count = 0;
-    const auto hr = stream->Read(buffer.data(), static_cast<ULONG>(buffer.size()), &count);
-    if (FAILED(hr) || count > buffer.size()) {
-      work.error = "Cannot read the audio stream";
-      return false;
-    }
-    if (!count) return true;
-    if (work.sourceBytes.size() > kMaxPreviewStreamBytes - count) {
-      work.error = "Audio stream exceeds the 256 MiB preview limit";
-      return false;
-    }
-    work.sourceBytes.insert(work.sourceBytes.end(), buffer.begin(), buffer.begin() + count);
+  work.bufferedStream = std::make_shared<std::vector<unsigned char>>();
+  const auto hr = ReadSequentialStream(*stream, *work.bufferedStream, stop);
+  if (FAILED(hr)) {
+    work.error = hr == HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE)
+        ? "Audio stream exceeds the 256 MiB preview limit" : "Cannot read the audio stream";
+    return false;
   }
-  return false;
+  return decode(*work.bufferedStream, audioOnly, work);
 }
-std::vector<unsigned char> playbackWav(audio::Pcm16Audio pcm) {
-  auto bytes = std::move(pcm.samples);
-  if (bytes.empty()) return {};
-  const auto dataSize = static_cast<std::uint32_t>(bytes.size());
-  bytes.insert(bytes.begin(), 44, 0);
-  const auto put = [&](std::size_t offset, std::uint32_t value, unsigned width) {
-    for (unsigned i = 0; i < width; ++i) bytes[offset + i] = static_cast<unsigned char>(value >> (8 * i));
-  };
-  std::memcpy(bytes.data(), "RIFF", 4);
-  put(4, dataSize + 36, 4);
-  std::memcpy(bytes.data() + 8, "WAVEfmt ", 8);
-  put(16, 16, 4); put(20, 1, 2); put(22, pcm.channels, 2);
-  put(24, pcm.sampleRate, 4); put(28, pcm.sampleRate * pcm.channels * 2, 4);
-  put(32, pcm.channels * 2, 2); put(34, 16, 2);
-  std::memcpy(bytes.data() + 36, "data", 4);
-  put(40, dataSize, 4);
-  return bytes;
-}
+
 struct WorkRequest {
   std::shared_ptr<PreviewWork> work;
   bool audio = false;
@@ -151,66 +187,25 @@ void CALLBACK loadPreview(PTP_CALLBACK_INSTANCE callback, void* context) noexcep
       inputReady = inputReady && SUCCEEDED(hr);
     }
     try {
-      bool acquired = false;
-      while (inputReady && !stop.stop_requested() && !acquired)
-        acquired = decodeSlots.try_acquire_for(std::chrono::milliseconds(20));
-      struct DecodeSlot {
-        bool owned;
-        ~DecodeSlot() { if (owned) decodeSlots.release(); }
-      } slot{acquired};
-      bool success = false;
-      if (inputReady && !stop.stop_requested()) {
-        if (stream) {
-          // A canceled reader may still be inside an external Read. Serialize
-          // Seek/Read so reusing that stream cannot corrupt either seek position.
-          std::unique_lock<std::timed_mutex> readLock(streamReadMutex, std::defer_lock);
-          while (!stop.stop_requested() && !readLock.try_lock_for(std::chrono::milliseconds(20))) {}
-          inputReady = !stop.stop_requested() && readStream(stream.Get(), work);
-        }
-        if (inputReady && !stop.stop_requested()) {
-          audio::WavDecoder decoder;
-          if (request->audio) {
-            auto pcm = work.path.empty() ? decoder.ReadPcm16(work.sourceBytes, stop)
-                                        : decoder.ReadPcm16(work.path, stop);
-            if (pcm) {
-              work.playback = playbackWav(std::move(pcm.value()));
-              success = !work.playback.empty();
-              if (success) std::vector<unsigned char>().swap(work.sourceBytes);
-              if (!success) work.error = "No audio samples";
-            } else work.error = pcm.error();
-          } else {
-            auto metadata = work.path.empty() ? decoder.ReadMetadata(work.sourceBytes, stop)
-                                             : decoder.ReadMetadata(work.path, stop);
-            if (metadata) {
-              work.metadata = metadata.value();
-              std::optional<audio::WaveformData> cached;
-              const auto root = WaveformCacheDirectory();
-              cache::WaveformStore store(root);
-              if (!work.path.empty() && !root.empty()) cached = store.Load(work.path, 768);
-              auto waveform = cached ? Result<audio::WaveformData>::Ok(std::move(*cached))
-                  : work.path.empty() ? decoder.ReadWaveformPreview(work.sourceBytes, 768, stop)
-                                      : decoder.ReadWaveformPreview(work.path, 768, stop);
-              if (waveform && !stop.stop_requested()) {
-                if (!cached && !work.path.empty() && !root.empty()) store.Save(work.path, 768, waveform.value());
-                auto bitmap = audio::WaveformBitmapRenderer::RenderToRgb(waveform.value(), {768, 180});
-                if (bitmap) { work.bitmap = std::move(bitmap.value()); success = true; }
-                else work.error = bitmap.error();
-              } else if (!waveform) work.error = waveform.error();
-            } else work.error = metadata.error();
+      CursorLease cursor;
+      if (stream && inputReady && !stop.stop_requested()) inputReady = cursor.acquire(stream.Get(), stop);
+      if (inputReady) {
+        while (!stop.stop_requested()) {
+          if (!decodeSlots.try_acquire_for(std::chrono::milliseconds(20))) continue;
+          struct DecodeSlot { ~DecodeSlot() { decodeSlots.release(); } } slot;
+          if (!stop.stop_requested()) {
+            if (stream) work.success = decodeStream(stream.Get(), request->audio, work);
+            else if (work.bufferedStream) work.success = decode(*work.bufferedStream, request->audio, work);
+            else work.success = decode(work.path, request->audio, work);
           }
+          break;
         }
-      }
-      if (!inputReady && work.error.empty()) work.error = "Cannot access the audio stream";
-      std::lock_guard lock(work.mutex);
-      work.success = success;
-      work.audioResult = request->audio;
-      work.ready = true;
+      } else work.error = "Cannot access the audio stream";
     } catch (...) {
-      std::lock_guard lock(work.mutex);
       work.success = false;
-      work.audioResult = request->audio;
-      work.ready = true;
     }
+    // A work item is never reused. Publish once, after its last write.
+    work.ready.store(true, std::memory_order_release);
   }
   if (SUCCEEDED(com)) CoUninitialize();
   ComModuleUnlock();
@@ -233,13 +228,13 @@ HRESULT queueLoad(const std::shared_ptr<PreviewWork>& work, bool audio, IStream*
   };
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                          reinterpret_cast<LPCWSTR>(&loadPreview), &request->module)) {
-    const auto error = HRESULT_FROM_WIN32(GetLastError());
+    const auto error = lastFailure();
     releasePacket();
     return error;
   }
   ComModuleLock();
   if (!TrySubmitThreadpoolCallback(loadPreview, request.get(), nullptr)) {
-    const auto error = HRESULT_FROM_WIN32(GetLastError());
+    const auto error = lastFailure();
     ComModuleUnlock();
     FreeLibrary(request->module);
     releasePacket();
@@ -247,18 +242,6 @@ HRESULT queueLoad(const std::shared_ptr<PreviewWork>& work, bool audio, IStream*
   }
   request.release();
   return S_OK;
-}
-std::wstring formatDuration(double seconds) {
-  const auto milliseconds = static_cast<long long>(seconds * 1000.0 + 0.5);
-  std::wostringstream text;
-  text << milliseconds / 60000 << L":" << std::setw(2) << std::setfill(L'0')
-       << (milliseconds / 1000) % 60 << L"." << std::setw(3) << milliseconds % 1000;
-  return text.str();
-}
-std::wstring formatChannels(std::uint16_t channels) {
-  if (channels == 1) return L"Mono";
-  if (channels == 2) return L"Stereo";
-  return std::to_wstring(channels) + L" channels";
 }
 } // namespace
 
@@ -272,6 +255,7 @@ HRESULT PreviewHandler::QueryInterface(REFIID riid, void** object) {
   if (!object) return E_POINTER;
   *object = nullptr;
   if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IPreviewHandler)) *object = static_cast<IPreviewHandler*>(this);
+  else if (IsEqualIID(riid, IID_IPreviewHandlerVisuals)) *object = static_cast<IPreviewHandlerVisuals*>(this);
   else if (IsEqualIID(riid, IID_IInitializeWithStream)) *object = static_cast<IInitializeWithStream*>(this);
   else if (IsEqualIID(riid, IID_IInitializeWithFile)) *object = static_cast<IInitializeWithFile*>(this);
   else if (IsEqualIID(riid, IID_IInitializeWithItem)) *object = static_cast<IInitializeWithItem*>(this);
@@ -289,14 +273,14 @@ ULONG PreviewHandler::Release() {
 }
 HRESULT PreviewHandler::Initialize(IStream* stream, DWORD) {
   if (!stream) return E_POINTER;
+  stream->AddRef();
   const bool requested = previewRequested_;
   ResetContentState();
   previewRequested_ = requested;
   LoadPreviewOptions();
-  stream->AddRef();
   sourceStream_ = stream;
   initialized_ = true;
-  return previewRequested_ && previewWindow_ ? BeginLoad() : S_OK;
+  return previewRequested_ ? DoPreview() : S_OK;
 }
 HRESULT PreviewHandler::Initialize(LPCWSTR path, DWORD) {
   if (!path || !*path) return E_INVALIDARG;
@@ -308,7 +292,7 @@ HRESULT PreviewHandler::Initialize(LPCWSTR path, DWORD) {
     displayName_ = displayNameFromPath(filePath_);
     LoadPreviewOptions();
     initialized_ = true;
-    return previewRequested_ && previewWindow_ ? BeginLoad() : S_OK;
+    return previewRequested_ ? DoPreview() : S_OK;
   } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
   catch (...) { return E_FAIL; }
 }
@@ -322,23 +306,19 @@ HRESULT PreviewHandler::Initialize(IShellItem* item, DWORD mode) {
   return Initialize(path.get(), mode);
 }
 HRESULT PreviewHandler::SetWindow(HWND parent, const RECT* rect) {
-  if (!parent || !rect) return E_INVALIDARG;
+  if (!rect || !IsWindow(parent)) return E_INVALIDARG;
+  if (previewWindow_ && parentWindow_ != parent && !SetParent(previewWindow_, parent)) return lastFailure();
   parentWindow_ = parent;
-  rect_ = *rect;
-  if (previewWindow_) {
-    SetParent(previewWindow_, parent);
-    SetWindowPos(previewWindow_, nullptr, rect_.left, rect_.top,
-                 std::max<LONG>(1, rect_.right - rect_.left),
-                 std::max<LONG>(1, rect_.bottom - rect_.top), SWP_NOZORDER | SWP_NOACTIVATE);
-  } else if (previewRequested_ && initialized_) return DoPreview();
-  return S_OK;
+  const auto hr = SetRect(rect);
+  if (SUCCEEDED(hr) && !previewWindow_ && previewRequested_ && initialized_) return DoPreview();
+  return hr;
 }
 HRESULT PreviewHandler::SetRect(const RECT* rect) {
   if (!rect) return E_POINTER;
   rect_ = *rect;
-  if (previewWindow_) SetWindowPos(previewWindow_, nullptr, rect_.left, rect_.top,
-      std::max<LONG>(1, rect_.right - rect_.left), std::max<LONG>(1, rect_.bottom - rect_.top),
-      SWP_NOZORDER | SWP_NOACTIVATE);
+  if (previewWindow_ && !SetWindowPos(previewWindow_, nullptr, rect_.left, rect_.top,
+      extent(rect_.left, rect_.right), extent(rect_.top, rect_.bottom),
+      SWP_NOZORDER | SWP_NOACTIVATE)) return lastFailure();
   return S_OK;
 }
 HRESULT PreviewHandler::DoPreview() {
@@ -347,7 +327,7 @@ HRESULT PreviewHandler::DoPreview() {
   const auto hr = CreatePreviewWindow();
   if (FAILED(hr)) return hr;
   ShowWindow(previewWindow_, SW_SHOW);
-  if (!work_) return BeginLoad();
+  if (!work_ && !hasMetadata_) return BeginLoad();
   MaybeAutoPlay();
   return S_OK;
 }
@@ -359,7 +339,7 @@ HRESULT PreviewHandler::Unload() {
 }
 HRESULT PreviewHandler::SetFocus() {
   if (!previewWindow_) return S_FALSE;
-  ::SetFocus(previewWindow_);
+  ::SetFocus(CanPlayAudio() && playButton_ ? playButton_ : previewWindow_);
   return S_OK;
 }
 HRESULT PreviewHandler::QueryFocus(HWND* focus) {
@@ -369,8 +349,7 @@ HRESULT PreviewHandler::QueryFocus(HWND* focus) {
 }
 HRESULT PreviewHandler::TranslateAccelerator(MSG* message) {
   if (!message) return E_POINTER;
-  if (message->message == WM_KEYDOWN && message->wParam == VK_SPACE)
-    return HandleSpaceKey(message->lParam) ? S_OK : S_FALSE;
+  if (message->message == WM_KEYDOWN && HandleKey(message->wParam, message->lParam)) return S_OK;
   return S_FALSE;
 }
 HRESULT PreviewHandler::SetSite(IUnknown* site) {
@@ -421,15 +400,25 @@ void PreviewHandler::ReleaseWindowClass() noexcept {
 }
 HRESULT PreviewHandler::CreatePreviewWindow() {
   if (previewWindow_) return S_OK;
-  if (!AcquireWindowClass()) return HRESULT_FROM_WIN32(GetLastError());
-  previewWindow_ = CreateWindowExW(0, kPreviewWindowClass, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-      rect_.left, rect_.top, std::max<LONG>(1, rect_.right - rect_.left),
-      std::max<LONG>(1, rect_.bottom - rect_.top), parentWindow_, nullptr, previewModule(), this);
+  if (!AcquireWindowClass()) return lastFailure();
+  theme_ = readTheme_();
+  previewWindow_ = CreateWindowExW(0, kPreviewWindowClass, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPCHILDREN,
+      rect_.left, rect_.top, extent(rect_.left, rect_.right),
+      extent(rect_.top, rect_.bottom), parentWindow_, nullptr, previewModule(), this);
   if (!previewWindow_) {
-    const auto hr = HRESULT_FROM_WIN32(GetLastError());
+    const auto hr = lastFailure();
     ReleaseWindowClass();
     return hr;
   }
+  playButton_ = CreateWindowExW(0, L"BUTTON", L"Play", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
+      0, 0, 1, 1, previewWindow_, nullptr, previewModule(), nullptr);
+  if (!playButton_ || !SetWindowSubclass(playButton_, ButtonProc, 1, reinterpret_cast<DWORD_PTR>(this))) {
+    DestroyPreviewWindow();
+    return E_FAIL;
+  }
+  // Explorer may not forward a broadcast WM_SETTINGCHANGE to its child pane.
+  // A window-owned timer also observes changes when playback is idle.
+  SetTimer(previewWindow_, kThemeTimerId, 1000, nullptr);
   return S_OK;
 }
 void PreviewHandler::DestroyPreviewWindow() noexcept {
@@ -442,88 +431,82 @@ void PreviewHandler::DestroyPreviewWindow() noexcept {
 void PreviewHandler::ResetContentState() noexcept {
   if (work_) work_->cancellation.request_stop();
   work_.reset();
-  StopPlayback();
-  if (sourceStream_) { sourceStream_->Release(); sourceStream_ = nullptr; }
+  auto* stream = std::exchange(sourceStream_, nullptr);
   if (previewWindow_) KillTimer(previewWindow_, kLoadTimerId);
   filePath_.clear(); displayName_.clear(); displayText_.clear();
-  metadata_ = {}; hasMetadata_ = false; waveformBitmap_ = {}; audioBytes_.clear();
-  SetRectEmpty(&playButtonRect_);
+  metadata_ = {}; hasMetadata_ = false; waveform_ = {}; pcm_ = {};
+  bufferedStream_.reset();
   initialized_ = false; previewRequested_ = false;
-  loading_ = false; audioLoading_ = false; audioUnavailable_ = false;
-  playWhenReady_ = false; autoPlayAttempted_ = false;
+  loading_ = false; audioLoading_ = false; audioUnavailable_ = false; deviceError_ = false;
+  autoPlayAttempted_ = false;
+  StopPlayback();
+  if (stream) stream->Release();
 }
 HRESULT PreviewHandler::BeginLoad(bool audio) noexcept {
+  if (!previewWindow_ || work_ || (audio && !hasMetadata_)) return E_UNEXPECTED;
+  auto fail = [&](HRESULT hr) {
+    if (previewWindow_) KillTimer(previewWindow_, kLoadTimerId);
+    work_.reset();
+    loading_ = audioLoading_ = playWhenReady_ = false;
+    audioUnavailable_ = audio;
+    Refresh();
+    return hr;
+  };
   try {
-    if (!audio) {
-      audioUnavailable_ = false;
-      work_ = std::make_shared<PreviewWork>();
-      work_->path = filePath_;
-      loading_ = true;
-      displayText_ = L"Loading audio preview...";
-    } else {
-      if (!work_ || loading_ || audioLoading_) return E_UNEXPECTED;
-      std::lock_guard lock(work_->mutex);
-      work_->ready = false;
-      work_->error.clear();
-      audioLoading_ = true;
-      playWhenReady_ = true;
-    }
-    // Register the polling timer before scheduling, so there is always a path
-    // to consume the result. No worker can send messages to a recycled HWND.
-    if (!SetTimer(previewWindow_, kLoadTimerId, 30, nullptr)) {
-      loading_ = audioLoading_ = false;
-      return HRESULT_FROM_WIN32(GetLastError());
-    }
-    const auto hr = queueLoad(work_, audio, audio ? nullptr : sourceStream_);
-    if (FAILED(hr)) {
-      loading_ = audioLoading_ = false;
-      if (audio) audioUnavailable_ = true;
-      displayText_ = L"Unable to start the audio preview.";
-      KillTimer(previewWindow_, kLoadTimerId);
-      InvalidateRect(previewWindow_, nullptr, TRUE);
-      return hr;
-    }
-    InvalidateRect(previewWindow_, nullptr, TRUE);
+    displayText_.clear();
+    audioUnavailable_ = deviceError_ = false;
+    auto work = std::make_shared<PreviewWork>();
+    work->path = filePath_;
+    work->bufferedStream = bufferedStream_;
+    work_ = work;
+    loadStarted_ = GetTickCount64();
+    loading_ = !audio;
+    audioLoading_ = playWhenReady_ = audio;
+    // Register the timer first. Workers never send messages to recycled HWNDs.
+    if (!SetTimer(previewWindow_, kLoadTimerId, 30, nullptr)) return fail(lastFailure());
+    const auto hr = queueLoad(work, audio, bufferedStream_ ? nullptr : sourceStream_);
+    if (work != work_) return E_ABORT; // reentrant selection during COM marshaling
+    if (FAILED(hr)) return fail(hr);
+    Refresh();
     return S_OK;
-  } catch (const std::bad_alloc&) {
-    loading_ = audioLoading_ = false;
-    return E_OUTOFMEMORY;
-  } catch (...) {
-    loading_ = audioLoading_ = false;
-    return E_FAIL;
-  }
+  } catch (const std::bad_alloc&) { return fail(E_OUTOFMEMORY); }
+  catch (...) { return fail(E_FAIL); }
 }
 void PreviewHandler::PollLoad() {
   if (!work_) return;
-  bool success, audioResult;
-  {
-    std::lock_guard lock(work_->mutex);
-    if (!work_->ready) return;
-    work_->ready = false;
-    success = work_->success;
-    audioResult = work_->audioResult;
-    if (success && audioResult) audioBytes_ = std::move(work_->playback);
-    else if (success) {
-      metadata_ = work_->metadata;
-      hasMetadata_ = true;
-      waveformBitmap_ = std::move(work_->bitmap);
-      if (!work_->name.empty()) displayName_ = std::move(work_->name);
-      displayText_.clear();
-    } else {
-      displayText_ = work_->error.empty() ? L"Unable to load the audio preview."
-                                         : widenAscii(work_->error);
-    }
+  if (!work_->ready.load(std::memory_order_acquire)) {
+    if (GetTickCount64() - loadStarted_ < kLoadTimeoutMs) return;
+    // Do not wait for an unresponsive provider or read its unpublished fields.
+    KillTimer(previewWindow_, kLoadTimerId);
+    work_->cancellation.request_stop();
+    work_.reset();
+    audioUnavailable_ = audioLoading_;
+    loading_ = audioLoading_ = playWhenReady_ = false;
+    displayText_ = L"Reading the audio timed out.";
+    Refresh();
+    return;
   }
   KillTimer(previewWindow_, kLoadTimerId);
-  if (audioResult) {
-    audioLoading_ = false;
-    audioUnavailable_ = !success;
-    if (success && playWhenReady_) TogglePlayback();
+  auto work = std::move(work_);
+  const bool audio = audioLoading_;
+  loading_ = audioLoading_ = false;
+  if (!work->success) {
+    audioUnavailable_ = audio;
+    playWhenReady_ = false;
+    if (!work->name.empty()) displayName_ = std::move(work->name);
+    if (!work->error.empty()) displayText_ = widenAscii(work->error);
+  } else if (audio) {
+    pcm_ = std::move(work->playback);
+    if (playWhenReady_) TogglePlayback();
   } else {
-    loading_ = false;
+    metadata_ = std::move(work->metadata);
+    hasMetadata_ = true;
+    waveform_ = std::move(work->waveform);
+    if (!work->name.empty()) displayName_ = std::move(work->name);
+    bufferedStream_ = std::move(work->bufferedStream);
     MaybeAutoPlay();
   }
-  InvalidateRect(previewWindow_, nullptr, TRUE);
+  Refresh();
 }
 void PreviewHandler::LoadPreviewOptions() noexcept {
   enableAudio_ = readSettingsDword(L"EnableAudio", 1);
@@ -538,344 +521,164 @@ void PreviewHandler::MaybeAutoPlay() noexcept {
   autoPlayAttempted_ = true;
   TogglePlayback();
 }
-bool PreviewHandler::HandleSpaceKey(LPARAM keyFlags) noexcept {
-  if (!spaceToPlay_ || !CanPlayAudio()) return false;
-  if (!(keyFlags & (static_cast<LPARAM>(1) << 30))) TogglePlayback();
+bool PreviewHandler::HandleKey(WPARAM key, LPARAM flags) noexcept {
+  if (!CanPlayAudio()) return false;
+  if (key == VK_ESCAPE && (audioLoading_ || isPlaying_)) {
+    TogglePlayback();
+    return true;
+  }
+  const bool enter = key == VK_RETURN && (::GetFocus() == playButton_ || ::GetFocus() == previewWindow_);
+  if (!enter && (key != VK_SPACE || !spaceToPlay_)) return false;
+  if (!(flags & (static_cast<LPARAM>(1) << 30))) TogglePlayback();
   return true;
 }
 void PreviewHandler::TogglePlayback() noexcept {
   if (isPlaying_) { StopPlayback(); return; }
   if (!CanPlayAudio()) return;
   if (audioLoading_) {
-    playWhenReady_ = !playWhenReady_;
-    InvalidateRect(previewWindow_, &playButtonRect_, TRUE);
+    work_->cancellation.request_stop();
+    work_.reset();
+    KillTimer(previewWindow_, kLoadTimerId);
+    audioLoading_ = playWhenReady_ = false;
+    Refresh();
     return;
   }
-  if (audioBytes_.empty()) { BeginLoad(true); return; }
-  playWhenReady_ = false;
-  WAVEFORMATEX format{};
-  // Use the conversion result: the source could have changed since the preview.
-  static_assert(offsetof(WAVEFORMATEX, cbSize) == 16);
-  std::memcpy(&format, audioBytes_.data() + 20, 16);
-  if (waveOutOpen(&waveOut_, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
-    waveOut_ = nullptr;
-    audioUnavailable_ = true;
-    InvalidateRect(previewWindow_, nullptr, TRUE);
-    return;
+  if (!pcm_) { BeginLoad(true); return; }
+  playWhenReady_ = deviceError_ = false;
+  lastProgress_ = GetTickCount64();
+  if (SetTimer(previewWindow_, kPlaybackTimerId, 50, nullptr)) playback_ = PlaybackSession::Start(pcm_);
+  if (!playback_) {
+    KillTimer(previewWindow_, kPlaybackTimerId);
+    deviceError_ = true;
   }
-  waveHeader_ = {};
-  waveHeader_.lpData = reinterpret_cast<LPSTR>(audioBytes_.data() + 44);
-  waveHeader_.dwBufferLength = static_cast<DWORD>(audioBytes_.size() - 44);
-  if (waveOutPrepareHeader(waveOut_, &waveHeader_, sizeof(waveHeader_)) != MMSYSERR_NOERROR ||
-      waveOutWrite(waveOut_, &waveHeader_, sizeof(waveHeader_)) != MMSYSERR_NOERROR) {
-    StopPlayback();
-    audioUnavailable_ = true;
-    InvalidateRect(previewWindow_, nullptr, TRUE);
-    return;
-  }
-  isPlaying_ = true;
-  // Completion comes from the device rather than an estimated duration timer.
-  if (!SetTimer(previewWindow_, kPlaybackTimerId, 50, nullptr)) StopPlayback();
-  InvalidateRect(previewWindow_, &playButtonRect_, TRUE);
+  isPlaying_ = !!playback_;
+  Refresh();
 }
 void PreviewHandler::StopPlayback() noexcept {
   playWhenReady_ = false;
-  if (waveOut_) {
-    // Release the device's references before resetting/freeing audioBytes_.
-    waveOutReset(waveOut_);
-    if (waveHeader_.dwFlags & WHDR_PREPARED) waveOutUnprepareHeader(waveOut_, &waveHeader_, sizeof(waveHeader_));
-    waveOutClose(waveOut_);
-    waveOut_ = nullptr;
-    waveHeader_ = {};
-  }
+  if (playback_) playback_->cancel();
+  playback_.reset();
   isPlaying_ = false;
-  if (previewWindow_) {
-    KillTimer(previewWindow_, kPlaybackTimerId);
-    InvalidateRect(previewWindow_, &playButtonRect_, TRUE);
-  }
-}
-void PreviewHandler::Paint(HDC dc) {
-  RECT clientRect{};
-  GetClientRect(previewWindow_, &clientRect);
-
-  HBRUSH background = CreateSolidBrush(RGB(250, 250, 250));
-  FillRect(dc, &clientRect, background);
-  DeleteObject(background);
-
-  SetBkMode(dc, TRANSPARENT);
-
-  RECT contentRect = clientRect;
-  InflateRect(&contentRect, -20, -18);
-  if (contentRect.right <= contentRect.left || contentRect.bottom <= contentRect.top) return;
-
-  RECT headerRect = contentRect;
-  headerRect.bottom = std::min<LONG>(headerRect.top + 58, contentRect.bottom);
-  PaintHeader(dc, headerRect);
-
-  RECT waveformRect = contentRect;
-  waveformRect.top = headerRect.bottom + 12;
-  waveformRect.bottom = std::min<LONG>(
-      waveformRect.top + std::min<LONG>(220, std::max<LONG>(110, (clientRect.bottom - clientRect.top) / 3)),
-      contentRect.bottom);
-  PaintWaveform(dc, waveformRect);
-
-  RECT metadataRect = contentRect;
-  metadataRect.top = waveformRect.bottom + 14;
-  PaintMetadata(dc, metadataRect);
+  elapsed_ = 0;
+  if (previewWindow_) KillTimer(previewWindow_, kPlaybackTimerId);
+  Refresh();
 }
 
-void PreviewHandler::PaintHeader(HDC dc, const RECT& rect) {
-  SetRectEmpty(&playButtonRect_);
-  RECT textRect = rect;
-  if (CanPlayAudio() && rect.right - rect.left >= 170) {
-    playButtonRect_ = rect;
-    playButtonRect_.left = playButtonRect_.right - 78;
-    playButtonRect_.top += 8;
-    playButtonRect_.bottom = std::min<LONG>(playButtonRect_.top + 30, rect.bottom);
-    textRect.right = playButtonRect_.left - 12;
+LRESULT CALLBACK PreviewHandler::ButtonProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
+                                            UINT_PTR id, DWORD_PTR data) {
+  auto* handler = reinterpret_cast<PreviewHandler*>(data);
+  if (message == WM_NCDESTROY) {
+    handler->playButton_ = nullptr;
+    RemoveWindowSubclass(window, ButtonProc, id);
+  } else if (message == WM_KEYDOWN && wparam == VK_ESCAPE && handler->HandleKey(wparam, lparam)) {
+    return 0;
+  } else if (message == WM_KEYDOWN && (wparam == VK_SPACE || wparam == VK_RETURN)) {
+    // Suppress the native space default when the user has disabled the shortcut.
+    handler->HandleKey(wparam, lparam);
+    return 0;
   }
-
-  HFONT titleFont = CreateFontW(-20, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-  HFONT bodyFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                               DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-
-  auto* oldFont = SelectObject(dc, titleFont);
-  SetTextColor(dc, RGB(24, 24, 24));
-  RECT titleRect = textRect;
-  titleRect.bottom = titleRect.top + 26;
-  const std::wstring title = displayName_.empty() ? L"AudioPreview" : displayName_;
-  DrawTextW(dc, title.c_str(), static_cast<int>(title.size()), &titleRect,
-            DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-  SelectObject(dc, bodyFont);
-  SetTextColor(dc, RGB(90, 90, 90));
-  RECT subtitleRect = textRect;
-  subtitleRect.top += 30;
-  std::wstring subtitle = audioUnavailable_ ? L"Audio playback unavailable" : hasMetadata_
-      ? widenAscii(metadata_.codec) + L" | " + formatDuration(metadata_.durationSeconds) + L" | " +
-            std::to_wstring(metadata_.sampleRate) + L" Hz"
-      : (loading_ ? L"Loading audio preview..." : L"Unable to read metadata");
-  DrawTextW(dc, subtitle.c_str(), static_cast<int>(subtitle.size()), &subtitleRect,
-            DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-  PaintTransport(dc, playButtonRect_);
-
-  SelectObject(dc, oldFont);
-  DeleteObject(titleFont);
-  DeleteObject(bodyFont);
-}
-
-void PreviewHandler::PaintWaveform(HDC dc, const RECT& rect) {
-  if (rect.bottom <= rect.top || rect.right <= rect.left) return;
-
-  HBRUSH frameBrush = CreateSolidBrush(RGB(238, 238, 238));
-  FillRect(dc, &rect, frameBrush);
-  DeleteObject(frameBrush);
-
-  if (waveformBitmap_.pixels.empty() || waveformBitmap_.width == 0 || waveformBitmap_.height == 0) {
-    SetTextColor(dc, RGB(110, 110, 110));
-    RECT textRect = rect;
-    InflateRect(&textRect, -12, -12);
-    DrawTextW(dc, loading_ ? L"Loading waveform..." : L"No waveform available", -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    return;
-  }
-
-  BITMAPINFO info{};
-  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-  info.bmiHeader.biWidth = static_cast<LONG>(waveformBitmap_.width);
-  info.bmiHeader.biHeight = -static_cast<LONG>(waveformBitmap_.height);
-  info.bmiHeader.biPlanes = 1;
-  info.bmiHeader.biBitCount = 24;
-  info.bmiHeader.biCompression = BI_RGB;
-
-  StretchDIBits(dc,
-                rect.left,
-                rect.top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                0,
-                0,
-                waveformBitmap_.width,
-                waveformBitmap_.height,
-                waveformBitmap_.pixels.data(),
-                &info,
-                DIB_RGB_COLORS,
-                SRCCOPY);
-}
-
-void PreviewHandler::PaintMetadata(HDC dc, const RECT& rect) {
-  if (rect.bottom <= rect.top || rect.right <= rect.left) return;
-
-  HFONT labelFont = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-  HFONT valueFont = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-  auto* oldFont = SelectObject(dc, labelFont);
-
-  if (!hasMetadata_) {
-    SetTextColor(dc, RGB(80, 80, 80));
-    RECT errorRect = rect;
-    DrawTextW(dc, displayText_.c_str(), static_cast<int>(displayText_.size()), &errorRect,
-              DT_LEFT | DT_TOP | DT_WORDBREAK);
-    SelectObject(dc, oldFont);
-    DeleteObject(labelFont);
-    DeleteObject(valueFont);
-    return;
-  }
-
-  struct Row {
-    const wchar_t* label;
-    std::wstring value;
-  };
-
-  const Row rows[] = {
-      {L"Duration", formatDuration(metadata_.durationSeconds)},
-      {L"Channels", formatChannels(metadata_.channels)},
-      {L"Sample rate", std::to_wstring(metadata_.sampleRate) + L" Hz"},
-      {L"Bit depth", std::to_wstring(metadata_.bitDepth) + L"-bit"},
-      {L"Frames", std::to_wstring(metadata_.frameCount)},
-      {L"Codec", widenAscii(metadata_.codec)},
-  };
-
-  const auto availableWidth = std::max<LONG>(1, rect.right - rect.left);
-  const auto columnWidth = std::max<LONG>(160, availableWidth / 2);
-  const auto rowHeight = 34;
-  for (int i = 0; i < static_cast<int>(std::size(rows)); ++i) {
-    const auto column = i % 2;
-    const auto row = i / 2;
-    RECT cell{
-        rect.left + column * columnWidth,
-        rect.top + row * rowHeight,
-        std::min<LONG>(rect.right, rect.left + (column + 1) * columnWidth - 14),
-        rect.top + (row + 1) * rowHeight};
-    if (cell.top >= rect.bottom) break;
-
-    RECT labelRect = cell;
-    labelRect.bottom = labelRect.top + 14;
-    SelectObject(dc, labelFont);
-    SetTextColor(dc, RGB(92, 92, 92));
-    DrawTextW(dc, rows[i].label, -1, &labelRect, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-    RECT valueRect = cell;
-    valueRect.top += 15;
-    SelectObject(dc, valueFont);
-    SetTextColor(dc, RGB(28, 28, 28));
-    DrawTextW(dc, rows[i].value.c_str(), static_cast<int>(rows[i].value.size()), &valueRect,
-              DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
-  }
-
-  SelectObject(dc, oldFont);
-  DeleteObject(labelFont);
-  DeleteObject(valueFont);
-}
-
-void PreviewHandler::PaintTransport(HDC dc, const RECT& rect) {
-  if (rect.bottom <= rect.top || rect.right <= rect.left) return;
-
-  HBRUSH fillBrush = CreateSolidBrush(isPlaying_ ? RGB(72, 72, 72) : RGB(0, 120, 212));
-  FillRect(dc, &rect, fillBrush);
-  DeleteObject(fillBrush);
-
-  HBRUSH borderBrush = CreateSolidBrush(isPlaying_ ? RGB(54, 54, 54) : RGB(0, 90, 158));
-  FrameRect(dc, &rect, borderBrush);
-  DeleteObject(borderBrush);
-
-  HFONT buttonFont = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                 DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-  auto* oldFont = SelectObject(dc, buttonFont);
-  SetTextColor(dc, RGB(255, 255, 255));
-  SetBkMode(dc, TRANSPARENT);
-
-  const wchar_t* label = isPlaying_ ? L"Stop" : audioLoading_ ? (playWhenReady_ ? L"Cancel" : L"Play") : L"Play";
-  RECT labelRect = rect;
-  DrawTextW(dc, label, -1, &labelRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-  SelectObject(dc, oldFont);
-  DeleteObject(buttonFont);
+  return DefSubclassProc(window, message, wparam, lparam);
 }
 
 LRESULT CALLBACK PreviewHandler::WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
   if (message == WM_NCCREATE) {
-    const auto* createStruct = reinterpret_cast<CREATESTRUCTW*>(lparam);
-    auto* handler = static_cast<PreviewHandler*>(createStruct->lpCreateParams);
-    SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(handler));
+    auto* create = reinterpret_cast<CREATESTRUCTW*>(lparam);
+    SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
   }
-
   auto* handler = reinterpret_cast<PreviewHandler*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+  if (!handler) return DefWindowProcW(window, message, wparam, lparam);
   switch (message) {
   case WM_ERASEBKGND:
     return 1;
-  case WM_LBUTTONUP:
-    if (handler != nullptr) {
-      POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-      if (PtInRect(&handler->playButtonRect_, point)) {
-        ::SetFocus(window);
-        handler->TogglePlayback();
-        return 0;
-      }
+  case WM_THEMECHANGED:
+  case WM_SETTINGCHANGE:
+  case WM_SYSCOLORCHANGE:
+    handler->theme_ = handler->readTheme_();
+    [[fallthrough]];
+  case WM_SIZE:
+  case WM_DPICHANGED_AFTERPARENT:
+    handler->Refresh();
+    break;
+  case WM_COMMAND:
+    if (handler->playButton_ && reinterpret_cast<HWND>(lparam) == handler->playButton_ &&
+        HIWORD(wparam) == BN_CLICKED) {
+      handler->TogglePlayback();
+      return 0;
+    }
+    break;
+  case WM_DRAWITEM:
+    if (lparam && reinterpret_cast<DRAWITEMSTRUCT*>(lparam)->hwndItem == handler->playButton_) {
+      handler->PaintTransport(*reinterpret_cast<DRAWITEMSTRUCT*>(lparam));
+      return TRUE;
     }
     break;
   case WM_KEYDOWN:
-    if (handler != nullptr && wparam == VK_SPACE) {
-      return handler->HandleSpaceKey(lparam) ? 0 : DefWindowProcW(window, message, wparam, lparam);
-    }
-    break;
-  case WM_SETCURSOR:
-    if (handler != nullptr && reinterpret_cast<HWND>(wparam) == window) {
-      POINT point{};
-      GetCursorPos(&point);
-      ScreenToClient(window, &point);
-      if (PtInRect(&handler->playButtonRect_, point)) {
-        SetCursor(LoadCursorW(nullptr, IDC_HAND));
-        return TRUE;
-      }
-    }
+    if (handler->HandleKey(wparam, lparam)) return 0;
     break;
   case WM_NCDESTROY:
-    if (handler) {
-      handler->StopPlayback();
-      if (handler->work_) handler->work_->cancellation.request_stop();
-      handler->work_.reset();
-      handler->loading_ = handler->audioLoading_ = false;
-      handler->hasMetadata_ = false;
-      handler->autoPlayAttempted_ = false;
-      handler->audioBytes_.clear();
-      handler->previewWindow_ = nullptr;
-      SetWindowLongPtrW(window, GWLP_USERDATA, 0);
-    }
+    KillTimer(window, kThemeTimerId);
+    SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+    handler->previewWindow_ = nullptr;
+    handler->parentWindow_ = nullptr;
+    handler->playButton_ = nullptr;
+    handler->StopPlayback();
+    if (handler->work_) handler->work_->cancellation.request_stop();
+    handler->work_.reset();
+    handler->loading_ = handler->audioLoading_ = false;
+    handler->hasMetadata_ = false;
+    handler->autoPlayAttempted_ = false;
+    handler->pcm_ = {};
+    handler->waveform_ = {};
     break;
   case WM_TIMER:
-    if (handler && wparam == kLoadTimerId) {
+    if (wparam == kThemeTimerId) {
+      const auto theme = handler->readTheme_();
+      if (theme != handler->theme_) {
+        handler->theme_ = theme;
+        handler->Refresh();
+      }
+      return 0;
+    }
+    if (wparam == kLoadTimerId) {
       try { handler->PollLoad(); }
       catch (...) {
         KillTimer(window, kLoadTimerId);
         handler->loading_ = handler->audioLoading_ = false;
         handler->audioUnavailable_ = true;
+        handler->Refresh();
       }
       return 0;
     }
-    if (handler != nullptr && wparam == kPlaybackTimerId) {
-      if (handler->waveHeader_.dwFlags & WHDR_DONE) handler->StopPlayback();
+    if (wparam == kPlaybackTimerId && handler->playback_) {
+      const auto& session = *handler->playback_;
+      if (session.finished()) {
+        handler->deviceError_ = session.failed();
+        handler->StopPlayback();
+      } else {
+        const double previous = handler->elapsed_;
+        handler->elapsed_ = std::min(session.elapsed(), handler->metadata_.durationSeconds);
+        if (previous != handler->elapsed_) {
+          handler->lastProgress_ = GetTickCount64();
+          handler->InvalidateProgress(previous);
+        } else if (GetTickCount64() - handler->lastProgress_ >= kDeviceTimeoutMs) {
+          // Covers stalls during open, position polling and device cleanup.
+          handler->deviceError_ = true;
+          handler->StopPlayback();
+        }
+      }
       return 0;
     }
     break;
-  case WM_PAINT:
-    if (handler != nullptr) {
-      PAINTSTRUCT paint{};
-      HDC dc = BeginPaint(window, &paint);
-      try { handler->Paint(dc); } catch (...) { /* Never unwind through a Win32 callback. */ }
-      EndPaint(window, &paint);
-      return 0;
-    }
-    break;
-  default:
-    break;
+  case WM_PRINTCLIENT:
+    try { handler->Paint(reinterpret_cast<HDC>(wparam)); } catch (...) {}
+    return 0;
+  case WM_PAINT: {
+    PAINTSTRUCT paint{};
+    HDC dc = BeginPaint(window, &paint);
+    try { if (dc) handler->Paint(dc); } catch (...) { /* Never unwind through Win32. */ }
+    EndPaint(window, &paint);
+    return 0;
+  }
   }
   return DefWindowProcW(window, message, wparam, lparam);
 }

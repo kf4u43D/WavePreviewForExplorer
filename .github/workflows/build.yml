@@ -11,29 +11,14 @@ jobs:
     strategy:
       matrix:
         configuration: [Debug, Release]
-    env:
-      VCPKG_ROOT: ${{ github.workspace }}\vcpkg
-      VCPKG_DEFAULT_TRIPLET: x64-windows
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Bootstrap pinned vcpkg
-        shell: pwsh
-        run: |
-          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
-          git clone https://github.com/microsoft/vcpkg "$env:VCPKG_ROOT"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git -C "$env:VCPKG_ROOT" checkout --detach $baseline
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
       - name: Configure
         shell: pwsh
         run: |
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake" -DWPV_BUILD_TESTS=ON
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DWPV_BUILD_TESTS=ON
 
       - name: Build
         shell: pwsh

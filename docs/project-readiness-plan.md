@@ -1,5 +1,9 @@
 # Plan de préparation et feuille de route
 
+> Archive de la phase de conception. Pour compiler la version actuelle, suivre
+> [les prérequis à jour](dependency-setup.md). Les anciennes propositions de
+> dépendances ne sont plus utilisées.
+
 Ce document rassemble les réflexions pratiques avant de transformer le starter kit AudioPreview for Explorer en extension Windows réellement utilisable. L'objectif est de clarifier ce qu'il faut installer, les risques attendus, puis l'ordre de travail recommandé.
 
 ## 1. Ce qu'il faut installer ou vérifier

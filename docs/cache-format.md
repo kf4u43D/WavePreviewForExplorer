@@ -2,14 +2,16 @@
 
 Le cache utilisé est `WaveformStore`, un ensemble de fichiers binaires dans
 `FOLDERID_LocalAppDataLow/AudioPreviewForExplorer/Waveforms`. Il reste facultatif :
-un échec de lecture ou d'écriture entraîne un recalcul. Le module SQLite historique
-n'est pas utilisé par ce cache.
+un échec de lecture déclenche un recalcul et un échec d'écriture laisse le rendu disponible.
 
-## Format version 1
+## Format version 2
+
+La version 2 invalide les anciennes formes d'onde qui pouvaient contenir de faux
+silences sur les sons très courts. Les entrées v1 sont recalculées à la demande.
 
 Chaque fichier `wpv-<empreinte>.wpc` contient, en little-endian :
 
-- signature de format de 8 octets : `WPVC0001` ;
+- signature de format de 8 octets `WPVC0002`
 - taille de la clé sur 32 bits ;
 - nombre de points sur 32 bits ;
 - nombre de canaux sur 32 bits, actuellement 1 ;
@@ -28,7 +30,9 @@ décodage puis `Save(source, points, waveform)`. Load mémorise la signature mê
 cas de cache absent. Save refuse la publication si la source a changé depuis.
 
 L'écriture passe par un fichier temporaire unique, fermé avant son remplacement
-atomique. Aucun fichier source n'est modifié. Les flux COM sans chemin stable ne
+atomique. Un verrou Windows par dossier coordonne les écritures dans la session.
+Si le verrou est pris, le résultat reste disponible et la mise en cache est ignorée.
+Aucun fichier source n'est modifié. Les flux COM sans chemin stable ne
 sont pas conservés dans ce cache.
 
 ## Limites

@@ -1,0 +1,22 @@
+# Discover cases from the selected build, so Debug and Release never share
+# executable paths. Each test has its own process, timeout and exit status.
+foreach(exe IN ITEMS
+    "$<TARGET_FILE:wpv-unit-tests>"
+    "$<TARGET_FILE:wpv-preview-tests>"
+    "$<TARGET_FILE:wpv-installer-tests>")
+  execute_process(COMMAND "${exe}" --list RESULT_VARIABLE result OUTPUT_VARIABLE tests
+                  OUTPUT_STRIP_TRAILING_WHITESPACE TIMEOUT 20)
+  if(NOT result STREQUAL "0" OR tests STREQUAL "")
+    message(FATAL_ERROR "Test discovery failed for ${exe} (${result})")
+  endif()
+  string(REPLACE "\n" ";" tests "${tests}")
+  foreach(test IN LISTS tests)
+    list(FIND discovered "${test}" index)
+    if(NOT index EQUAL -1)
+      message(FATAL_ERROR "Duplicate case ${test}")
+    endif()
+    list(APPEND discovered "${test}")
+    add_test("${test}" "${exe}" "${test}")
+    set_tests_properties("${test}" PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+  endforeach()
+endforeach()

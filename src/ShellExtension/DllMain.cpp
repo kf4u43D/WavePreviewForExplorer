@@ -35,10 +35,6 @@ bool TryGetShellClassKind(REFCLSID clsid, ShellClassKind& kind) {
   return false;
 }
 
-bool IsThumbnailProviderClsid(REFCLSID clsid) {
-  return IsClsidString(clsid, WPV_CLSID_THUMBNAIL_PROVIDER_WSTRING);
-}
-
 class ShellClassFactory final : public IClassFactory {
 public:
   explicit ShellClassFactory(ShellClassKind kind) : kind_(kind) { wpv::shell::ComModuleAddObject(); }

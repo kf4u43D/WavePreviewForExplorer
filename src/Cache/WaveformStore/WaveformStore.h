@@ -4,7 +4,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <unordered_map>
+#include <vector>
 
 namespace wpv::cache {
 class WaveformStore {
@@ -17,6 +17,8 @@ public:
 private:
   std::filesystem::path root_;
   std::mutex mutex_;
-  std::unordered_map<std::string, std::string> capturedSignatures_;
+  // Explorer normally uses one snapshot per store. Keep a bounded list for
+  // callers decoding more than one file or resolution before publication.
+  std::vector<std::string> capturedSignatures_;
 };
 }

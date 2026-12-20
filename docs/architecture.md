@@ -7,8 +7,9 @@ scripts de développement utilisant le même moteur.
 ## Décodage
 
 `AudioEngine/Decoders/WavDecoder` partage la validation RIFF et le décodage entre
-les entrées fichier et mémoire. Il produit métadonnées, waveform min/max et
-échantillons PCM16 pour le lecteur. Les entrées fichier sont lues par blocs.
+les fichiers, les tampons et les flux COM repositionnables. Il produit les métadonnées,
+les extrema et les échantillons PCM16 à partir de PCM 8, 16, 24 ou 32 bits et de flottants IEEE 32 ou 64 bits. La lecture par blocs utilise au plus 64 Kio
+par requête. Le PCM16 mono ou stéréo est transféré directement dans le tampon final.
 Les bornes des chunks, les formats et les calculs de tailles sont vérifiés avant
 l'allocation et l'accès aux échantillons. L'annulation utilise un stop_token.
 
@@ -16,8 +17,9 @@ l'allocation et l'accès aux échantillons. L'annulation utilise un stop_token.
 
 Initialize conserve la source sans lire ni convertir tout le fichier. DoPreview
 crée une fenêtre Win32 puis lance un travail dans le pool Windows. Les IStream
-sont transférés entre appartements COM par marshaling ; leurs lectures sont
-sérialisées pour préserver le curseur lors d'une annulation et réutilisation.
+sont transférés entre appartements COM par marshaling. Seules les lectures du
+même objet COM sont sérialisées. Les flux sans taille connue ou sans accès
+aléatoire utilisent un tampon de relecture borné, sans fichier temporaire.
 
 Chaque travail conserve un état indépendant et une référence au module DLL.
 Le volet récupère les résultats sur son thread via un timer. Unload demande
@@ -30,13 +32,24 @@ pendant son existence et est désinscrite après fermeture de sa dernière fenê
 
 ## Audio et rendu
 
-La conversion PCM16 est déclenchée à la demande, ou par l'auto-play. Chaque volet
-possède son périphérique waveOut et attend sa fin effective ; il libère les buffers
-après arrêt du périphérique. L'entrée et la sortie de lecture tamponnée restent
-plafonnées à 256 Mio.
+La conversion PCM16 est déclenchée à la demande ou par la lecture automatique.
+`PlaybackSession` gère les opérations WinMM dans le pool Windows, y compris
+l’ouverture, le suivi de position et la fermeture. Le volet signale l’annulation
+par événement. Le travail conserve son tampon tant que le pilote renvoie
+`WAVERR_STILLPLAYING`. Au plus deux sessions peuvent occuper les pilotes dans
+un processus. L’entrée et la sortie PCM sont plafonnées à 256 Mio chacune.
+Le volet abandonne une lecture de source après 30 s et signale une erreur après
+8 s sans progression du périphérique.
 
-Le rendu actuel utilise une bitmap RGB et GDI/Win32. Le thème sombre, la mise à
-l'échelle DPI complète et l'accessibilité du bouton dessiné restent des évolutions.
+Les vignettes écrivent directement dans une DIB BGRA. Le décodeur vérifie
+un budget d’une seconde entre les lectures. L’accès au cache et les appels
+système bloquants ne sont pas préemptibles. Les deux rendus agrègent les points
+par colonne de pixels. Pendant la lecture, le volet conserve une surface GDI
+de 2 097 152 pixels au maximum, actualise le temps et invalide les deux positions
+du curseur. Il libère la surface à l’arrêt et la recrée après une modification
+de taille ou du thème. Les fenêtres trop grandes utilisent le dessin direct.
+Le bouton natif, les couleurs de l’hôte, le contraste élevé et le DPI de
+la fenêtre font partie du rendu.
 
 ## Cache et installation
 

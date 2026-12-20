@@ -1,16 +1,6 @@
 $ErrorActionPreference = "Stop"
-
-$vcpkgRoot = "C:\dev\vcpkg"
-if (!(Test-Path $vcpkgRoot)) {
-  Write-Host "Installing vcpkg to $vcpkgRoot"
-  git clone https://github.com/microsoft/vcpkg $vcpkgRoot
-  & "$vcpkgRoot\bootstrap-vcpkg.bat"
-} else {
-  Write-Host "vcpkg already exists at $vcpkgRoot"
+foreach ($tool in @("cmake", "ctest", "git")) {
+  & $tool --version
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
-
-Write-Host "Checking CMake"
-cmake --version
-Write-Host "Checking Git"
-git --version
-Write-Host "Bootstrap completed. Configure with ./scripts/configure.ps1"
+Write-Host "No dependency downloads required. Configure with ./scripts/configure.ps1"

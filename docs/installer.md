@@ -28,11 +28,83 @@ The installer window lets you choose:
 - registered extensions, default `.wav,.wave`;
 - preview handler and thumbnail provider registration;
 - Explorer restart during install/uninstall;
+- optional general-purpose columns for music folders;
 - audio playback;
 - auto-play;
 - Space key Play/Stop.
 
-Use `Install` to copy the DLL and register Explorer integration. Use `Apply options` to change audio options after install. Use `Status` to inspect the active registration. Use `Uninstall` to remove AudioPreview HKCU shell entries.
+Use `Install` to copy the DLL and register Explorer integration. Use `Apply options` to change audio options after install. Use `Refresh status` to inspect the active registration. Use `Uninstall...` to remove AudioPreview HKCU shell entries. The form remains responsive during operations and disables conflicting actions until completion.
+
+## Open the interactive preview
+
+Select a WAV file in File Explorer. If you see a static waveform with **Share**
+and **Properties**, the **Details** pane is open. Press **Alt+P** to switch to
+the **Preview** pane. It shows the time ruler, playback controls and audio
+metadata. Restarting Explorer reloads the extension but does not select this pane.
+
+With **Audio playback** and **Auto-play** enabled, opening the Preview pane on
+a WAV starts playback. The button reads **Stop** while playing and returns to
+**Play** at the end. On a short sample the change can be very brief.
+
+The preview follows the Windows app color mode. Windows high contrast takes
+priority. The pane checks for changes even if the host misses a notification.
+The thumbnail provider draws a centred waveform in a square transparent icon
+up to 256 px. This avoids opaque intermediate sizes observed when Windows
+resamples very large thumbnails. The interactive preview is independent.
+
+## Refresh cached WAV thumbnails
+
+After updating, older folders can still show white rectangles or differently
+sized waveforms. Windows stores these images separately from AudioPreview's
+waveform data. Install the new provider with **Restart Explorer** enabled first.
+Finish file transfers before restarting Explorer.
+
+1. Select **Refresh thumbnails...** next to **Refresh status**.
+2. Choose a local folder below the drive root. Choose **Yes** to include its
+   subfolders, **No** for this folder only, or **Cancel** to do nothing.
+3. Check the refreshed, skipped and failed counts. Press **F5** in Explorer if
+   an open view still shows old images. You can cancel with **Esc** while
+   processing. The current Windows operation finishes first.
+
+For example, to include the subfolders of a sample library, run
+
+```powershell
+.\AudioPreviewInstaller.exe refresh-thumbnails "D:\Audio\Samples" --recursive
+```
+
+Only existing Windows thumbnails for `.wav` and `.wave` files are requested for
+regeneration. A cache miss or unavailable cached image is skipped. Explorer
+generates new thumbnails on demand. Network locations, links and offline
+items are excluded. The command leaves the audio files, modification times,
+folder views and unrelated thumbnails alone.
+
+## Music folder columns
+
+Select **Use general columns for music folders** and choose **Install** or
+**Apply options**. This optional, per-user choice copies the General items
+column list into the Explorer Music template. The standard list contains Name,
+Date modified, Type and Size. It applies to folders classified as Music,
+including folders with formats other than WAV. Picture, video and document
+templates are left alone.
+
+Explorer can reuse saved layouts for folders you have already visited. The
+installer preserves those layouts, including any **Apply to Folders** defaults.
+For an existing folder you want to change, open its properties, choose the
+Customize tab and set **Optimize this folder for** to **General items**.
+Reopen the folder. If Explorer retains its cached templates, restart Explorer
+when convenient.
+
+Clear the checkbox and choose **Apply options** to restore the earlier
+template. Resetting options and uninstalling also restore it, including with
+`--keep-settings`. If another program has since replaced the columns, its
+choice is preserved. Refreshing this option does not erase folder history.
+
+The installer stores a backup in `HKCU\Software\AudioPreviewForExplorer\MusicColumns`
+and edits only the per-user Music detail view under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FolderTypes`.
+This behavior depends on Explorer's handling of per-user templates. See
+[Windows folder types](https://learn.microsoft.com/en-us/windows/win32/shell/foldertypeid)
+and [how Explorer resolves saved views](https://github.com/LesFerch/WinSetView/blob/main/Manual.md#background).
 
 ## Command Line
 
@@ -47,6 +119,8 @@ Configure:
 ```powershell
 .\AudioPreviewInstaller.exe configure --autoplay on
 .\AudioPreviewInstaller.exe configure --autoplay off
+.\AudioPreviewInstaller.exe configure --music-columns on
+.\AudioPreviewInstaller.exe configure --music-columns off
 .\AudioPreviewInstaller.exe configure --reset-options
 ```
 

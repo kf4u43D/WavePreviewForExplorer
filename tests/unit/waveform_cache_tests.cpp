@@ -1,15 +1,19 @@
 #include "WaveformStore/WaveformStore.h"
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
-#include <gtest/gtest.h>
+#include "TestCase.h"
 #include <iomanip>
+#include <latch>
 #include <limits>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace {
-class WaveformCache : public ::testing::Test {
+class WaveformCache : public ::wpv::test::Fixture {
 protected:
   void SetUp() override {
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -37,6 +41,13 @@ protected:
     return cache_ / name.str();
   }
   std::filesystem::path firstEntry() const { return std::filesystem::directory_iterator(cache_)->path(); }
+  void seedOlderEntries(unsigned count) const {
+    const auto old = std::filesystem::file_time_type::clock::now() - std::chrono::hours(1);
+    for (unsigned i = 0; i < count; ++i) {
+      std::ofstream(entryPath(i), std::ios::binary) << "old";
+      std::filesystem::last_write_time(entryPath(i), old);
+    }
+  }
   std::filesystem::path directory_;
   std::filesystem::path cache_;
   std::filesystem::path source_;
@@ -63,6 +74,20 @@ TEST_F(WaveformCache, RequiresSourceSnapshotBeforeSave) {
   wpv::cache::WaveformStore store(cache_);
   EXPECT_FALSE(store.Save(source_, 2, waveform_));
   EXPECT_FALSE(std::filesystem::exists(cache_));
+}
+
+TEST_F(WaveformCache, KeepsPendingResolutionsBoundedAndIndependent) {
+  wpv::cache::WaveformStore store(cache_);
+  for (unsigned points = 1; points <= 129; ++points) EXPECT_FALSE(store.Load(source_, points));
+  auto single = waveform_;
+  single.points.resize(1);
+  EXPECT_FALSE(store.Save(source_, 1, single));
+  ASSERT_TRUE(store.Save(source_, 2, waveform_));
+  auto larger = waveform_;
+  larger.points.resize(129);
+  ASSERT_TRUE(store.Save(source_, 129, larger));
+  ASSERT_TRUE(store.Load(source_, 2));
+  ASSERT_TRUE(store.Load(source_, 129));
 }
 
 TEST_F(WaveformCache, RefusesSaveWhenSourceChangesDuringDecode) {
@@ -95,11 +120,31 @@ TEST_F(WaveformCache, KeepsDifferentSourcesSeparate) {
   EXPECT_FALSE(store.Load(other, 2));
 }
 
+TEST_F(WaveformCache, DoesNotTouchHardLinkedFilesOnLoad) {
+  wpv::cache::WaveformStore store(cache_);
+  EXPECT_FALSE(store.Load(source_, 2));
+  ASSERT_TRUE(store.Save(source_, 2, waveform_));
+  const auto linked = directory_ / "outside-cache";
+  std::error_code error;
+  std::filesystem::create_hard_link(firstEntry(), linked, error);
+  if (error) { std::cerr << error.message(); throw wpv::test::Skip{}; }
+  std::filesystem::last_write_time(linked, std::filesystem::file_time_type::clock::now() - std::chrono::hours(1));
+  const auto stamp = std::filesystem::last_write_time(linked);
+  EXPECT_FALSE(store.Load(source_, 2));
+  EXPECT_EQ(std::filesystem::last_write_time(linked), stamp);
+}
+
 TEST_F(WaveformCache, IgnoresCorruptTruncatedAndObsoleteCacheFiles) {
   wpv::cache::WaveformStore store(cache_);
   EXPECT_FALSE(store.Load(source_, 2));
   ASSERT_TRUE(store.Save(source_, 2, waveform_));
   const auto entry = firstEntry();
+  {
+    std::fstream file(entry, std::ios::binary | std::ios::in | std::ios::out);
+    file.write("WPVC0001", 8);
+  }
+  EXPECT_FALSE(store.Load(source_, 2));
+  ASSERT_TRUE(store.Save(source_, 2, waveform_));
   {
     std::fstream file(entry, std::ios::binary | std::ios::in | std::ios::out);
     file.put('X');
@@ -154,14 +199,88 @@ TEST_F(WaveformCache, BoundsEntriesAndKeepsUnrelatedFiles) {
   std::filesystem::create_directory(cache_);
   for (unsigned i = 0; i < 513; ++i) std::ofstream(entryPath(i), std::ios::binary) << "old";
   std::ofstream(cache_ / "unrelated.txt") << "keep";
+  const auto foreign = cache_ / "wpv-abcdefghijklmnop.wpc";
+  std::ofstream(foreign) << "keep";
+  std::filesystem::last_write_time(foreign, std::filesystem::file_time_type::clock::now() - std::chrono::hours(24));
   wpv::cache::WaveformStore store(cache_);
   EXPECT_FALSE(store.Load(source_, 2));
   ASSERT_TRUE(store.Save(source_, 2, waveform_));
   unsigned count = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(cache_)) if (entry.path().extension() == ".wpc") ++count;
+  for (const auto& entry : std::filesystem::directory_iterator(cache_)) {
+    if (entry.path() != foreign && entry.path().extension() == ".wpc") ++count;
+  }
   EXPECT_LE(count, 512u);
   EXPECT_TRUE(std::filesystem::exists(cache_ / "unrelated.txt"));
+  EXPECT_TRUE(std::filesystem::exists(foreign));
   EXPECT_TRUE(store.Load(source_, 2));
+}
+
+TEST_F(WaveformCache, ReplacingEntryAtCapacityPreservesOtherEntries) {
+  wpv::cache::WaveformStore store(cache_);
+  EXPECT_FALSE(store.Load(source_, 2));
+  ASSERT_TRUE(store.Save(source_, 2, waveform_));
+  const auto current = firstEntry();
+  seedOlderEntries(511);
+  waveform_.points[0].max = 0.25f;
+  ASSERT_TRUE(store.Save(source_, 2, waveform_));
+  const auto replacement = store.Load(source_, 2);
+  ASSERT_TRUE(replacement);
+  ASSERT_EQ(replacement->points.size(), 2u);
+  EXPECT_FLOAT_EQ(replacement->points[0].max, 0.25f);
+  EXPECT_TRUE(std::filesystem::exists(current));
+  EXPECT_EQ(std::distance(std::filesystem::directory_iterator(cache_), std::filesystem::directory_iterator{}), 512);
+}
+
+TEST_F(WaveformCache, EvictsOnlyOldestHexNameAndRefreshesHit) {
+  wpv::cache::WaveformStore store(cache_);
+  EXPECT_FALSE(store.Load(source_, 2));
+  ASSERT_TRUE(store.Save(source_, 2, waveform_));
+  const auto current = firstEntry();
+  seedOlderEntries(511);
+  const auto oldest = entryPath(0x1af);
+  const auto now = std::filesystem::file_time_type::clock::now();
+  std::filesystem::last_write_time(oldest, now - std::chrono::hours(2));
+  std::filesystem::last_write_time(current, now - std::chrono::hours(3));
+  ASSERT_TRUE(store.Load(source_, 2));
+  EXPECT_FALSE(store.Load(source_, 3));
+  waveform_.points.resize(3);
+  ASSERT_TRUE(store.Save(source_, 3, waveform_));
+  EXPECT_FALSE(std::filesystem::exists(oldest));
+  EXPECT_TRUE(std::filesystem::exists(current));
+  EXPECT_EQ(std::distance(std::filesystem::directory_iterator(cache_), std::filesystem::directory_iterator{}), 512);
+}
+
+TEST_F(WaveformCache, ConcurrentStoresHonorLimitsAndPublishWholeEntries) {
+  std::filesystem::create_directory(cache_);
+  seedOlderEntries(511);
+  constexpr unsigned workers = 8;
+  std::latch ready(workers);
+  std::atomic<unsigned> published{0};
+  std::atomic<bool> consistent{true};
+  std::vector<std::jthread> writers;
+  for (unsigned points = 2; points < 2 + workers; ++points) {
+    writers.emplace_back([&, points] {
+      wpv::cache::WaveformStore store(cache_);
+      auto waveform = waveform_;
+      waveform.points.resize(points, {-0.75f, 0.5f});
+      if (store.Load(source_, points)) consistent = false;
+      ready.arrive_and_wait();
+      if (store.Save(source_, points, waveform)) {
+        ++published;
+        const auto loaded = store.Load(source_, points);
+        if (!loaded || loaded->points.size() != points) consistent = false;
+      }
+    });
+  }
+  writers.clear();
+  EXPECT_TRUE(consistent.load());
+  EXPECT_GT(published.load(), 0u);
+  unsigned count = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(cache_)) {
+    EXPECT_EQ(entry.path().extension(), ".wpc");
+    ++count;
+  }
+  EXPECT_EQ(count, 512u);
 }
 
 TEST_F(WaveformCache, BoundsTotalBytes) {

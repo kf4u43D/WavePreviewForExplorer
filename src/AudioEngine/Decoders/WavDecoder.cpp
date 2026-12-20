@@ -1,4 +1,5 @@
 #include "WavDecoder.h"
+#include "../Waveform/WaveformBuilder.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -7,14 +8,26 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 namespace wpv::audio {
 namespace {
 constexpr std::uint64_t kMaxPlaybackBytes = 256ull * 1024 * 1024;
-constexpr unsigned kMaxWaveformPoints = 1024 * 1024;
 constexpr unsigned kMaxRiffChunks = 65536;
 constexpr std::size_t kReadBufferBytes = 64 * 1024;
+static_assert(kReadBufferBytes >= std::numeric_limits<std::uint16_t>::max()); // One complete frame always fits.
+
+struct DecodeControl {
+  std::stop_token stop;
+  WavDecoder::Deadline deadline = WavDecoder::Deadline::max();
+
+  const char* interruption() const {
+    if (stop.stop_requested()) return "Cancelled";
+    if (deadline != WavDecoder::Deadline::max() && std::chrono::steady_clock::now() >= deadline) return "Deadline exceeded";
+    return nullptr;
+  }
+};
 
 struct RiffInfo {
   std::uint16_t audioFormat = 0;
@@ -26,26 +39,31 @@ struct RiffInfo {
   std::uint64_t dataOffset = 0;
 };
 
-// Both entry points use the same parser and bounds checks. File input keeps a
+// All entry points use the same parser and bounds checks. File input keeps a
 // single handle open from validation through decoding and reads audio in blocks.
 class FileSource {
 public:
   explicit FileSource(const std::filesystem::path& path) : file_(path, std::ios::binary | std::ios::ate) {
     const auto end = file_.tellg();
     valid_ = static_cast<bool>(file_) && end >= 0;
-    if (valid_) size_ = static_cast<std::uint64_t>(end);
+    if (valid_) position_ = size_ = static_cast<std::uint64_t>(end);
   }
   bool valid() const { return valid_; }
   std::uint64_t size() const { return size_; }
   bool read(std::uint64_t offset, std::span<unsigned char> destination) {
     if (offset > size_ || destination.size() > size_ - offset) return false;
-    file_.seekg(static_cast<std::streamoff>(offset));
+    // Keep the stream's read-ahead buffer intact for adjacent chunks and
+    // sequential blocks of audio, especially on network drives.
+    if (offset != position_) file_.seekg(static_cast<std::streamoff>(offset));
     file_.read(reinterpret_cast<char*>(destination.data()), static_cast<std::streamsize>(destination.size()));
-    return static_cast<bool>(file_);
+    if (!file_) return false;
+    position_ = offset + destination.size();
+    return true;
   }
 private:
   std::ifstream file_;
   std::uint64_t size_ = 0;
+  std::uint64_t position_ = 0;
   bool valid_ = false;
 };
 
@@ -54,6 +72,10 @@ public:
   explicit MemorySource(std::span<const unsigned char> bytes) : bytes_(bytes) {}
   bool valid() const { return true; }
   std::uint64_t size() const { return bytes_.size(); }
+  std::span<const unsigned char> audio(std::uint64_t offset, std::size_t count) const {
+    // The parser already checked the complete data chunk against this span.
+    return bytes_.subspan(static_cast<std::size_t>(offset), count);
+  }
   bool read(std::uint64_t offset, std::span<unsigned char> destination) {
     if (offset > bytes_.size() || destination.size() > bytes_.size() - offset) return false;
     if (!destination.empty()) std::memcpy(destination.data(), bytes_.data() + offset, destination.size());
@@ -73,8 +95,8 @@ std::uint32_t read32(const unsigned char* bytes) {
 }
 
 template <typename Source>
-Result<RiffInfo> parseRiff(Source& source, std::stop_token stop) {
-  if (stop.stop_requested()) return Result<RiffInfo>::Error("Cancelled");
+Result<RiffInfo> parseRiff(Source& source, const DecodeControl& control) {
+  if (const auto* error = control.interruption()) return Result<RiffInfo>::Error(error);
   if (!source.valid()) return Result<RiffInfo>::Error("Cannot open file");
   std::array<unsigned char, 12> header{};
   if (!source.read(0, header)) return Result<RiffInfo>::Error("Truncated RIFF header");
@@ -90,7 +112,7 @@ Result<RiffInfo> parseRiff(Source& source, std::stop_token stop) {
   unsigned chunkCount = 0;
   for (std::uint64_t offset = header.size(); offset < riffEnd;) {
     if (++chunkCount > kMaxRiffChunks) return Result<RiffInfo>::Error("Too many RIFF chunks");
-    if (stop.stop_requested()) return Result<RiffInfo>::Error("Cancelled");
+    if (const auto* error = control.interruption()) return Result<RiffInfo>::Error(error);
     std::array<unsigned char, 8> chunk{};
     if (riffEnd - offset < chunk.size() || !source.read(offset, chunk)) {
       return Result<RiffInfo>::Error("Truncated chunk header");
@@ -98,13 +120,32 @@ Result<RiffInfo> parseRiff(Source& source, std::stop_token stop) {
     const std::uint64_t chunkBytes = read32(chunk.data() + 4);
     const auto dataStart = offset + chunk.size();
     const auto paddedBytes = chunkBytes + (chunkBytes & 1u);
-    if (paddedBytes > riffEnd - dataStart) return Result<RiffInfo>::Error("Chunk exceeds RIFF bounds or lacks padding");
+    if (paddedBytes > riffEnd - dataStart) {
+      // Some sample writers physically pad odd audio but omit that byte from
+      // the RIFF size. Only a complete, final metadata payload can cross the
+      // declared boundary by one byte. Never extend the bounds for audio.
+      const bool metadata = (chunkBytes >= 4 && std::memcmp(chunk.data(), "LIST", 4) == 0) ||
+                            (chunkBytes >= 602 && std::memcmp(chunk.data(), "bext", 4) == 0);
+      if (!metadata || !haveFmt || !haveData || !(info.dataBytes & 1u) || (chunkBytes & 1u) ||
+          source.size() != riffEnd + 1 || dataStart + chunkBytes != riffEnd + 1) {
+        return Result<RiffInfo>::Error("Chunk exceeds RIFF bounds or lacks padding");
+      }
+      std::array<unsigned char, 1> byte{};
+      if (const auto* error = control.interruption()) return Result<RiffInfo>::Error(error);
+      if (!source.read(info.dataOffset + info.dataBytes, byte) || byte[0] != 0) {
+        return Result<RiffInfo>::Error("Missing WAV data padding");
+      }
+      if (const auto* error = control.interruption()) return Result<RiffInfo>::Error(error);
+      if (!source.read(riffEnd, byte)) return Result<RiffInfo>::Error("Truncated WAV metadata");
+      break;
+    }
 
     if (std::memcmp(chunk.data(), "fmt ", 4) == 0) {
       if (haveFmt) return Result<RiffInfo>::Error("Duplicate fmt chunk");
       if (chunkBytes < 16) return Result<RiffInfo>::Error("Truncated fmt chunk");
       std::array<unsigned char, 40> fmt{};
       const auto bytesToRead = static_cast<std::size_t>(std::min<std::uint64_t>(fmt.size(), chunkBytes));
+      if (const auto* error = control.interruption()) return Result<RiffInfo>::Error(error);
       if (!source.read(dataStart, std::span(fmt).first(bytesToRead))) return Result<RiffInfo>::Error("Truncated fmt chunk");
       info.audioFormat = read16(fmt.data());
       info.channels = read16(fmt.data() + 2);
@@ -124,7 +165,7 @@ Result<RiffInfo> parseRiff(Source& source, std::stop_token stop) {
         }
         info.audioFormat = static_cast<std::uint16_t>(subFormat);
         const auto validBits = read16(fmt.data() + 18);
-        if (validBits == 0 || validBits > info.bitsPerSample || (info.audioFormat == 3 && validBits != 32)) {
+        if (validBits == 0 || validBits > info.bitsPerSample || (info.audioFormat == 3 && validBits != info.bitsPerSample)) {
           return Result<RiffInfo>::Error("Invalid WAV valid bits per sample");
         }
         const auto channelMask = read32(fmt.data() + 20);
@@ -132,7 +173,7 @@ Result<RiffInfo> parseRiff(Source& source, std::stop_token stop) {
       }
       if (info.audioFormat != 1 && info.audioFormat != 3) return Result<RiffInfo>::Error("Unsupported WAV encoding");
       if ((info.audioFormat == 1 && info.bitsPerSample != 8 && info.bitsPerSample != 16 && info.bitsPerSample != 24 && info.bitsPerSample != 32) ||
-          (info.audioFormat == 3 && info.bitsPerSample != 32)) {
+          (info.audioFormat == 3 && info.bitsPerSample != 32 && info.bitsPerSample != 64)) {
         return Result<RiffInfo>::Error("Unsupported WAV bit depth");
       }
       // Never narrow this product before validation: a wrapped alignment can be
@@ -153,54 +194,80 @@ Result<RiffInfo> parseRiff(Source& source, std::stop_token stop) {
     }
     offset = dataStart + paddedBytes;
   }
+  if (const auto* error = control.interruption()) return Result<RiffInfo>::Error(error);
   if (!haveFmt || !haveData) return Result<RiffInfo>::Error("Missing fmt or data chunk");
   if (info.dataBytes % info.blockAlign != 0) return Result<RiffInfo>::Error("Incomplete WAV frame");
   return Result<RiffInfo>::Ok(info);
 }
 
+// Return the signed integer value without rounding or unaligned loads.
+std::int32_t pcmValue(const unsigned char* bytes, unsigned bits) {
+  switch (bits) {
+  case 8: return static_cast<int>(bytes[0]) - 128;
+  case 16: return std::bit_cast<std::int16_t>(read16(bytes));
+  case 24: {
+    const auto value = read16(bytes) | (static_cast<std::uint32_t>(bytes[2]) << 16);
+    return static_cast<std::int32_t>(value ^ 0x00800000u) - 0x00800000;
+  }
+  case 32: return std::bit_cast<std::int32_t>(read32(bytes));
+  default: return 0; // Unreachable after format validation.
+  }
+}
+
 double decodeSample(const unsigned char* bytes, const RiffInfo& info) {
   if (info.audioFormat == 3) {
-    const auto sample = std::bit_cast<float>(read32(bytes));
-    return std::isfinite(sample) ? std::clamp(static_cast<double>(sample), -1.0, 1.0) : 0.0;
+    const auto low = read32(bytes);
+    const auto sample = info.bitsPerSample == 32
+        ? static_cast<double>(std::bit_cast<float>(low))
+        : std::bit_cast<double>(low | (static_cast<std::uint64_t>(read32(bytes + 4)) << 32));
+    return std::isfinite(sample) ? std::clamp(sample, -1.0, 1.0) : 0.0;
   }
-  switch (info.bitsPerSample) {
-  case 8: return (static_cast<double>(bytes[0]) - 128.0) / 128.0;
-  case 16: return static_cast<double>(std::bit_cast<std::int16_t>(read16(bytes))) / 32768.0;
-  case 24: {
-    auto bits = static_cast<std::uint32_t>(bytes[0]) | (static_cast<std::uint32_t>(bytes[1]) << 8) |
-                (static_cast<std::uint32_t>(bytes[2]) << 16);
-    if (bits & 0x00800000u) bits |= 0xFF000000u;
-    return static_cast<double>(std::bit_cast<std::int32_t>(bits)) / 8388608.0;
-  }
-  case 32: return static_cast<double>(std::bit_cast<std::int32_t>(read32(bytes))) / 2147483648.0;
-  default: return 0.0; // Unreachable after format validation.
+  return static_cast<double>(pcmValue(bytes, info.bitsPerSample)) / (1u << (info.bitsPerSample - 1));
+}
+
+template <unsigned Bits>
+void addPcmBlock(detail::WaveformBuilder& builder, const unsigned char* frames, std::size_t count, unsigned channels) {
+  constexpr auto stride = Bits / 8;
+  constexpr auto scale = 1.0 / (1u << (Bits - 1));
+  if (channels == 1) {
+    builder.addBlock(count, [=](std::size_t i) { return pcmValue(frames + i * stride, Bits); }, scale);
+  } else {
+    builder.addBlock(count, [=](std::size_t i) {
+      const auto* left = frames + i * 2 * stride;
+      using Sum = std::conditional_t<Bits == 32, std::int64_t, std::int32_t>;
+      return static_cast<Sum>(pcmValue(left, Bits)) + pcmValue(left + stride, Bits);
+    }, scale * 0.5);
   }
 }
 
 template <typename Source, typename Consumer>
-Result<bool> visitFrames(Source& source, const RiffInfo& info, std::stop_token stop, Consumer&& consume) {
+Result<bool> visitBlocks(Source& source, const RiffInfo& info, const DecodeControl& control, Consumer&& consume) {
   const auto frameCount = info.dataBytes / info.blockAlign;
-  const auto framesPerRead = std::max<std::size_t>(1, kReadBufferBytes / info.blockAlign);
-  std::vector<unsigned char> buffer(framesPerRead * info.blockAlign);
+  const auto framesPerRead = std::min<std::size_t>(static_cast<std::size_t>(frameCount), kReadBufferBytes / info.blockAlign);
+  std::vector<unsigned char> buffer;
+  if constexpr (!std::is_same_v<Source, MemorySource>) buffer.resize(framesPerRead * info.blockAlign);
   for (std::uint64_t firstFrame = 0; firstFrame < frameCount;) {
-    if (stop.stop_requested()) return Result<bool>::Error("Cancelled");
+    if (const auto* error = control.interruption()) return Result<bool>::Error(error);
     const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(framesPerRead, frameCount - firstFrame));
-    if (!source.read(info.dataOffset + firstFrame * info.blockAlign, std::span(buffer).first(count * info.blockAlign))) {
-      return Result<bool>::Error("Truncated WAV data");
-    }
-    for (std::size_t frame = 0; frame < count; ++frame) {
-      if ((frame & 511u) == 0 && stop.stop_requested()) return Result<bool>::Error("Cancelled");
-      consume(firstFrame + frame, buffer.data() + frame * info.blockAlign);
+    const auto offset = info.dataOffset + firstFrame * info.blockAlign;
+    const auto bytes = count * info.blockAlign;
+    if constexpr (std::is_same_v<Source, MemorySource>) {
+      consume(source.audio(offset, bytes).data(), count);
+    } else {
+      const bool read = source.read(offset, std::span(buffer).first(bytes));
+      if (const auto* error = control.interruption()) return Result<bool>::Error(error);
+      if (!read) return Result<bool>::Error("Truncated WAV data");
+      consume(buffer.data(), count);
     }
     firstFrame += count;
   }
-  if (stop.stop_requested()) return Result<bool>::Error("Cancelled");
+  if (const auto* error = control.interruption()) return Result<bool>::Error(error);
   return Result<bool>::Ok(true);
 }
 
 template <typename Source>
 Result<AudioMetadata> readMetadata(Source& source, std::stop_token stop) {
-  const auto parsed = parseRiff(source, stop);
+  const auto parsed = parseRiff(source, {stop});
   if (!parsed) return Result<AudioMetadata>::Error(parsed.error());
   const auto& info = parsed.value();
   AudioMetadata metadata;
@@ -214,36 +281,64 @@ Result<AudioMetadata> readMetadata(Source& source, std::stop_token stop) {
 }
 
 template <typename Source>
-Result<WaveformData> readWaveform(Source& source, unsigned targetPoints, std::stop_token stop) {
-  if (targetPoints > kMaxWaveformPoints) return Result<WaveformData>::Error("Too many waveform points");
-  const auto parsed = parseRiff(source, stop);
+Result<WaveformData> readWaveform(Source& source, unsigned targetPoints, const DecodeControl& control) {
+  if (const auto* error = control.interruption()) return Result<WaveformData>::Error(error);
+  if (targetPoints > detail::WaveformBuilder::maxPoints) return Result<WaveformData>::Error("Too many waveform points");
+  const auto parsed = parseRiff(source, control);
   if (!parsed) return Result<WaveformData>::Error(parsed.error());
   const auto& info = parsed.value();
-  WaveformData waveform;
-  waveform.channels = 1;
   const auto frameCount = info.dataBytes / info.blockAlign;
-  if (targetPoints == 0 || frameCount == 0) return Result<WaveformData>::Ok(std::move(waveform));
-  waveform.points.assign(targetPoints, {1.0f, -1.0f});
+  if (targetPoints == 0 || frameCount == 0) return Result<WaveformData>::Ok({1, {}});
+  detail::WaveformBuilder builder(frameCount, targetPoints);
   const auto bytesPerSample = info.bitsPerSample / 8u;
-  const auto decoded = visitFrames(source, info, stop, [&](std::uint64_t frameIndex, const unsigned char* frame) {
-    double mixed = 0.0;
-    for (unsigned channel = 0; channel < info.channels; ++channel) mixed += decodeSample(frame + channel * bytesPerSample, info);
-    const auto sample = static_cast<float>(mixed / info.channels);
-    // RIFF has a 32-bit data length and targetPoints is capped, so this cannot overflow.
-    const auto bucket = static_cast<std::size_t>(frameIndex * targetPoints / frameCount);
-    auto& point = waveform.points[bucket];
-    point.min = std::min(point.min, sample);
-    point.max = std::max(point.max, sample);
+  const auto decoded = visitBlocks(source, info, control, [&](const unsigned char* frames, std::size_t count) {
+    if (info.audioFormat == 1 && info.channels <= 2) {
+      switch (info.bitsPerSample) {
+      case 8: return addPcmBlock<8>(builder, frames, count, info.channels);
+      case 16: return addPcmBlock<16>(builder, frames, count, info.channels);
+      case 24: return addPcmBlock<24>(builder, frames, count, info.channels);
+      case 32: return addPcmBlock<32>(builder, frames, count, info.channels);
+      }
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto* frame = frames + i * info.blockAlign;
+      double mixed = 0.0;
+      for (unsigned channel = 0; channel < info.channels; ++channel) mixed += decodeSample(frame + channel * bytesPerSample, info);
+      builder.add(static_cast<float>(mixed / info.channels));
+    }
   });
   if (!decoded) return Result<WaveformData>::Error(decoded.error());
-  for (auto& point : waveform.points) if (point.min > point.max) point = {0.0f, 0.0f};
-  return Result<WaveformData>::Ok(std::move(waveform));
+  return Result<WaveformData>::Ok(builder.take());
+}
+
+void writeSample(unsigned char* output, std::int16_t sample) {
+  const auto bits = std::bit_cast<std::uint16_t>(sample);
+  output[0] = static_cast<unsigned char>(bits & 0xFFu);
+  output[1] = static_cast<unsigned char>(bits >> 8);
+}
+
+template <unsigned Bits>
+void convertPcmBlock(unsigned char* output, const unsigned char* input, std::size_t samples) {
+  for (std::size_t i = 0; i < samples; ++i) {
+    const auto value = pcmValue(input + i * (Bits / 8), Bits);
+    if constexpr (Bits == 8) {
+      writeSample(output + i * 2, static_cast<std::int16_t>(value * 256));
+    } else {
+      // Round halfway cases away from zero like lround(). Widen before
+      // adding the bias so that +INT32_MAX can saturate instead of wrapping.
+      constexpr auto shift = Bits - 16;
+      constexpr auto half = std::int64_t{1} << (shift - 1);
+      const auto rounded = (value + half - (value < 0)) >> shift;
+      writeSample(output + i * 2, static_cast<std::int16_t>(std::min<std::int64_t>(rounded, 32767)));
+    }
+  }
 }
 
 template <typename Source>
 Result<Pcm16Audio> readPcm16(Source& source, std::stop_token stop) {
+  if (stop.stop_requested()) return Result<Pcm16Audio>::Error("Cancelled");
   if (source.size() > kMaxPlaybackBytes) return Result<Pcm16Audio>::Error("WAV is too large for buffered playback");
-  const auto parsed = parseRiff(source, stop);
+  const auto parsed = parseRiff(source, {stop});
   if (!parsed) return Result<Pcm16Audio>::Error(parsed.error());
   const auto& info = parsed.value();
   Pcm16Audio audio;
@@ -254,22 +349,55 @@ Result<Pcm16Audio> readPcm16(Source& source, std::stop_token stop) {
   if (outputBytes > kMaxPlaybackBytes || static_cast<std::uint64_t>(audio.sampleRate) * audio.channels * 2u > std::numeric_limits<std::uint32_t>::max()) {
     return Result<Pcm16Audio>::Error("PCM playback buffer or byte rate is too large");
   }
-  audio.samples.resize(static_cast<std::size_t>(outputBytes));
-  const auto bytesPerSample = info.bitsPerSample / 8u;
-  const auto decoded = visitFrames(source, info, stop, [&](std::uint64_t frameIndex, const unsigned char* frame) {
-    for (unsigned channel = 0; channel < audio.channels; ++channel) {
-      double sample = 0.0;
-      if (info.channels <= 2) {
-        sample = decodeSample(frame + channel * bytesPerSample, info);
+  if (stop.stop_requested()) return Result<Pcm16Audio>::Error("Cancelled");
+  // Reserve once, then grow by block so a cancelled request doesn't first
+  // have to initialize the entire playback buffer.
+  audio.samples.reserve(static_cast<std::size_t>(outputBytes));
+  if (info.bitsPerSample == 16 && info.channels <= 2) {
+    // Validated mono/stereo PCM16 is already in the playback byte format.
+    // Read straight into the result, keeping cancellation granular.
+    for (std::size_t offset = 0; offset < outputBytes; offset += kReadBufferBytes) {
+      if (stop.stop_requested()) return Result<Pcm16Audio>::Error("Cancelled");
+      const auto count = std::min(kReadBufferBytes, static_cast<std::size_t>(outputBytes) - offset);
+      if constexpr (std::is_same_v<Source, MemorySource>) {
+        const auto block = source.audio(info.dataOffset + offset, count);
+        audio.samples.insert(audio.samples.end(), block.begin(), block.end());
       } else {
-        for (unsigned sourceChannel = 0; sourceChannel < info.channels; ++sourceChannel) sample += decodeSample(frame + sourceChannel * bytesPerSample, info);
-        sample /= info.channels;
+        audio.samples.resize(offset + count);
+        if (!source.read(info.dataOffset + offset, std::span(audio.samples).subspan(offset, count))) {
+          return Result<Pcm16Audio>::Error(stop.stop_requested() ? "Cancelled" : "Truncated WAV data");
+        }
       }
-      const auto value = static_cast<std::int16_t>(std::clamp(std::lround(sample * 32768.0), -32768l, 32767l));
-      const auto bits = std::bit_cast<std::uint16_t>(value);
-      const auto offset = static_cast<std::size_t>((frameIndex * audio.channels + channel) * 2u);
-      audio.samples[offset] = static_cast<unsigned char>(bits & 0xFFu);
-      audio.samples[offset + 1] = static_cast<unsigned char>(bits >> 8);
+    }
+    if (stop.stop_requested()) return Result<Pcm16Audio>::Error("Cancelled");
+    return Result<Pcm16Audio>::Ok(std::move(audio));
+  }
+  const auto bytesPerSample = info.bitsPerSample / 8u;
+  const auto decoded = visitBlocks(source, info, {stop}, [&](const unsigned char* frames, std::size_t count) {
+    const auto offset = audio.samples.size();
+    const auto samples = count * audio.channels;
+    audio.samples.resize(offset + samples * 2);
+    auto* output = audio.samples.data() + offset;
+    if (info.audioFormat == 1 && info.channels <= 2) {
+      switch (info.bitsPerSample) {
+      case 8: return convertPcmBlock<8>(output, frames, samples);
+      case 24: return convertPcmBlock<24>(output, frames, samples);
+      case 32: return convertPcmBlock<32>(output, frames, samples);
+      }
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto* frame = frames + i * info.blockAlign;
+      for (unsigned channel = 0; channel < audio.channels; ++channel) {
+        double sample = 0.0;
+        if (info.channels <= 2) {
+          sample = decodeSample(frame + channel * bytesPerSample, info);
+        } else {
+          for (unsigned sourceChannel = 0; sourceChannel < info.channels; ++sourceChannel) sample += decodeSample(frame + sourceChannel * bytesPerSample, info);
+          sample /= info.channels;
+        }
+        writeSample(output, static_cast<std::int16_t>(std::clamp(std::lround(sample * 32768.0), -32768l, 32767l)));
+        output += 2;
+      }
     }
   });
   if (!decoded) return Result<Pcm16Audio>::Error(decoded.error());
@@ -278,6 +406,7 @@ Result<Pcm16Audio> readPcm16(Source& source, std::stop_token stop) {
 } // namespace
 
 Result<AudioMetadata> WavDecoder::ReadMetadata(const std::filesystem::path& path, std::stop_token stop) const {
+  if (stop.stop_requested()) return Result<AudioMetadata>::Error("Cancelled");
   FileSource source(path);
   return readMetadata(source, stop);
 }
@@ -285,20 +414,35 @@ Result<AudioMetadata> WavDecoder::ReadMetadata(std::span<const unsigned char> by
   MemorySource source(bytes);
   return readMetadata(source, stop);
 }
-Result<WaveformData> WavDecoder::ReadWaveformPreview(const std::filesystem::path& path, unsigned targetPoints, std::stop_token stop) const {
-  FileSource source(path);
-  return readWaveform(source, targetPoints, stop);
+Result<AudioMetadata> WavDecoder::ReadMetadata(WaveformSource& source, std::stop_token stop) const {
+  return readMetadata(source, stop);
 }
-Result<WaveformData> WavDecoder::ReadWaveformPreview(std::span<const unsigned char> bytes, unsigned targetPoints, std::stop_token stop) const {
+Result<WaveformData> WavDecoder::ReadWaveformPreview(const std::filesystem::path& path, unsigned targetPoints,
+                                                    std::stop_token stop, Deadline deadline) const {
+  const DecodeControl control{stop, deadline};
+  if (const auto* error = control.interruption()) return Result<WaveformData>::Error(error);
+  FileSource source(path);
+  return readWaveform(source, targetPoints, control);
+}
+Result<WaveformData> WavDecoder::ReadWaveformPreview(std::span<const unsigned char> bytes, unsigned targetPoints,
+                                                    std::stop_token stop, Deadline deadline) const {
   MemorySource source(bytes);
-  return readWaveform(source, targetPoints, stop);
+  return readWaveform(source, targetPoints, {stop, deadline});
+}
+Result<WaveformData> WavDecoder::ReadWaveformPreview(WaveformSource& source, unsigned targetPoints,
+                                                    std::stop_token stop, Deadline deadline) const {
+  return readWaveform(source, targetPoints, {stop, deadline});
 }
 Result<Pcm16Audio> WavDecoder::ReadPcm16(const std::filesystem::path& path, std::stop_token stop) const {
+  if (stop.stop_requested()) return Result<Pcm16Audio>::Error("Cancelled");
   FileSource source(path);
   return readPcm16(source, stop);
 }
 Result<Pcm16Audio> WavDecoder::ReadPcm16(std::span<const unsigned char> bytes, std::stop_token stop) const {
   MemorySource source(bytes);
+  return readPcm16(source, stop);
+}
+Result<Pcm16Audio> WavDecoder::ReadPcm16(WaveformSource& source, std::stop_token stop) const {
   return readPcm16(source, stop);
 }
 } // namespace wpv::audio

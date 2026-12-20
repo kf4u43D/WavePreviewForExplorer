@@ -1,5 +1,6 @@
 #include "WaveformBitmapRenderer.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <limits>
@@ -10,24 +11,29 @@ namespace wpv::audio {
 namespace {
 constexpr std::uint64_t kBmpHeaderBytes = 14u + 40u;
 constexpr std::uint64_t kMaxPixelBufferBytes = 256ull * 1024ull * 1024ull;
-constexpr std::uint8_t kWaveformBlueR = 0;
-constexpr std::uint8_t kWaveformBlueG = 120;
-constexpr std::uint8_t kWaveformBlueB = 212;
+constexpr std::uint32_t kBackground = 0xfff8f8f8;
+constexpr std::uint32_t kAxis = 0xffbebebe;
+constexpr std::uint32_t kWaveformBlue = 0xff0078d4;
 
-void putPixel(std::vector<std::uint8_t>& pixels, unsigned width, unsigned height, unsigned x, unsigned y,
-              std::uint8_t r, std::uint8_t g, std::uint8_t b) {
-  if (x >= width || y >= height) return;
-  const auto offset = (static_cast<std::size_t>(y) * width + x) * 3;
-  pixels[offset + 0] = r;
-  pixels[offset + 1] = g;
-  pixels[offset + 2] = b;
+float normalizedAmplitude(float value) noexcept {
+  return std::isfinite(value) ? std::clamp(value, -1.0f, 1.0f) : 0.0f;
 }
 
 unsigned amplitudeToY(float amplitude, unsigned height) {
-  const auto clamped = std::clamp(amplitude, -1.0f, 1.0f);
-  const auto normalized = (clamped + 1.0f) * 0.5f;
+  const auto normalized = (amplitude + 1.0f) * 0.5f;
   const auto y = static_cast<unsigned>((1.0f - normalized) * static_cast<float>(height - 1) + 0.5f);
   return std::min(y, height - 1);
+}
+
+template <typename PaintPixel>
+void drawColumns(const WaveformData& waveform, unsigned width, unsigned height, PaintPixel paint) noexcept {
+  for (unsigned x = 0; x < width; ++x) {
+    paint((height / 2) * width + x, kAxis);
+    const auto point = WaveformBitmapRenderer::Column(waveform, x, width);
+    const auto yTop = amplitudeToY(point.max, height);
+    const auto yBottom = amplitudeToY(point.min, height);
+    for (auto y = yTop; y <= yBottom; ++y) paint(y * width + x, kWaveformBlue);
+  }
 }
 
 template <typename T>
@@ -59,6 +65,44 @@ Result<bool> validateBitmapShape(unsigned width, unsigned height) {
 }
 }
 
+WaveformPoint WaveformBitmapRenderer::Column(const WaveformData& waveform, unsigned x, unsigned width) noexcept {
+  const auto count = waveform.points.size();
+  if (x >= width || !count) return {};
+  std::size_t begin, end;
+  if (count <= width) {
+    begin = static_cast<std::size_t>(static_cast<std::uint64_t>(x) * count / width);
+    end = begin + 1;
+  } else {
+    // Include each point in exactly one column. Split the product to avoid
+    // overflow in ceil(column * count / width) even for a large input vector.
+    const auto whole = count / width;
+    const std::uint64_t remainder = count % width;
+    const auto boundary = [=](unsigned column) {
+      return column * whole + static_cast<std::size_t>((column * remainder + width - 1) / width);
+    };
+    begin = boundary(x);
+    end = boundary(x + 1);
+  }
+  WaveformPoint result{1.0f, -1.0f};
+  for (auto i = begin; i < end; ++i) {
+    const auto low = normalizedAmplitude(waveform.points[i].min);
+    const auto high = normalizedAmplitude(waveform.points[i].max);
+    result.min = std::min(result.min, std::min(low, high));
+    result.max = std::max(result.max, std::max(low, high));
+  }
+  return result;
+}
+
+bool WaveformBitmapRenderer::RenderToBgra(const WaveformData& waveform, const WaveformBitmapOptions& options,
+                                          std::span<std::uint32_t> pixels, Background background) noexcept {
+  if (waveform.points.empty() || pixels.empty() || pixels.size_bytes() > kMaxPixelBufferBytes ||
+      static_cast<std::uint64_t>(options.width) * options.height != pixels.size()) return false;
+  std::fill(pixels.begin(), pixels.end(), background == Background::Transparent ? 0u : kBackground);
+  drawColumns(waveform, options.width, options.height,
+              [pixels](unsigned index, std::uint32_t color) { pixels[index] = color; });
+  return true;
+}
+
 Result<RgbBitmap> WaveformBitmapRenderer::RenderToRgb(const WaveformData& waveform,
                                                       const WaveformBitmapOptions& options) {
   const auto width = options.width;
@@ -70,25 +114,12 @@ Result<RgbBitmap> WaveformBitmapRenderer::RenderToRgb(const WaveformData& wavefo
   RgbBitmap bitmap;
   bitmap.width = width;
   bitmap.height = height;
-  bitmap.pixels.assign(static_cast<std::size_t>(width) * height * 3, 248);
-  const auto centerY = height / 2;
-  for (unsigned x = 0; x < width; ++x) {
-    putPixel(bitmap.pixels, width, height, x, centerY, 190, 190, 190);
-  }
-
-  for (unsigned x = 0; x < width; ++x) {
-    const auto pointIndex = std::min<std::size_t>(
-        (static_cast<std::uint64_t>(x) * waveform.points.size()) / width,
-        waveform.points.size() - 1);
-    const auto& point = waveform.points[pointIndex];
-    auto yTop = amplitudeToY(point.max, height);
-    auto yBottom = amplitudeToY(point.min, height);
-    if (yTop > yBottom) std::swap(yTop, yBottom);
-    for (auto y = yTop; y <= yBottom; ++y) {
-      putPixel(bitmap.pixels, width, height, x, y, kWaveformBlueR, kWaveformBlueG, kWaveformBlueB);
-      if (y == yBottom) break;
-    }
-  }
+  bitmap.pixels.assign(static_cast<std::size_t>(width) * height * 3, static_cast<std::uint8_t>(kBackground));
+  drawColumns(waveform, width, height, [&](unsigned index, std::uint32_t color) {
+    bitmap.pixels[index * 3] = static_cast<std::uint8_t>(color >> 16);
+    bitmap.pixels[index * 3 + 1] = static_cast<std::uint8_t>(color >> 8);
+    bitmap.pixels[index * 3 + 2] = static_cast<std::uint8_t>(color);
+  });
 
   return Result<RgbBitmap>::Ok(std::move(bitmap));
 }
@@ -127,16 +158,17 @@ Result<bool> WaveformBitmapRenderer::WriteBmp(const std::filesystem::path& outpu
   writeLE<std::uint32_t>(out, 0);
 
   const std::uint8_t padding[3] = {0, 0, 0};
-  const auto& pixels = bitmap.value().pixels;
-  for (int y = static_cast<int>(height) - 1; y >= 0; --y) {
-    for (unsigned x = 0; x < width; ++x) {
-      const auto offset = (static_cast<std::size_t>(y) * width + x) * 3;
-      const std::uint8_t bgr[3] = {pixels[offset + 2], pixels[offset + 1], pixels[offset + 0]};
-      out.write(reinterpret_cast<const char*>(bgr), sizeof(bgr));
-    }
-    out.write(reinterpret_cast<const char*>(padding), rowPadding);
+  // The bitmap is local. Convert RGB to bottom-up BGR in place to keep
+  // memory bounded and avoid a stream write for every pixel.
+  auto& pixels = bitmap.value().pixels;
+  for (unsigned y = height; y > 0 && out; --y) {
+    auto* row = pixels.data() + (y - 1) * rowBytes;
+    for (std::size_t i = 0; i < rowBytes; i += 3) std::swap(row[i], row[i + 2]);
+    out.write(reinterpret_cast<const char*>(row), static_cast<std::streamsize>(rowBytes));
+    if (rowPadding) out.write(reinterpret_cast<const char*>(padding), rowPadding);
   }
 
+  out.close();
   if (!out) return Result<bool>::Error("Failed to write bitmap");
   return Result<bool>::Ok(true);
 }

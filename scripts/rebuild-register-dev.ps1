@@ -2,7 +2,6 @@
 param(
   [string]$BuildDir = "build",
   [string]$Configuration = "Debug",
-  [string]$VcpkgRoot = $env:VCPKG_ROOT,
   [string]$Generator = "Visual Studio 17 2022",
   [string]$Architecture = "x64",
   [string[]]$Extensions = @(".wav", ".wave"),
@@ -58,9 +57,6 @@ $buildParams = @{
   Configuration = $Configuration
   Generator = $Generator
   Architecture = $Architecture
-}
-if (![string]::IsNullOrWhiteSpace($VcpkgRoot)) {
-  $buildParams.VcpkgRoot = $VcpkgRoot
 }
 if ($Clean) {
   $buildParams.Clean = $true

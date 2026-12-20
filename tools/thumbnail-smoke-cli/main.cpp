@@ -1,10 +1,9 @@
 #include "ThumbnailProvider/ThumbnailProvider.h"
-#include <cstring>
+#include <shlwapi.h>
+#include <wrl/client.h>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
-#include <vector>
 #include <windows.h>
 
 namespace {
@@ -18,19 +17,6 @@ bool parseSize(const wchar_t* text, unsigned& value) {
   if (end == text || *end != L'\0' || parsed == 0 || parsed > 2048) return false;
   value = static_cast<unsigned>(parsed);
   return true;
-}
-
-bool readFileBytes(const std::filesystem::path& path, std::vector<char>& bytes) {
-  std::ifstream in(path, std::ios::binary | std::ios::ate);
-  if (!in) return false;
-  const auto size = in.tellg();
-  if (size < 0) return false;
-  bytes.resize(static_cast<std::size_t>(size));
-  in.seekg(0);
-  if (!bytes.empty()) {
-    in.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-  }
-  return static_cast<bool>(in) || bytes.empty();
 }
 
 bool inspectBitmap(HBITMAP bitmap, WTS_ALPHATYPE alphaType) {
@@ -81,39 +67,14 @@ int wmain(int argc, wchar_t** argv) {
   }
   DeleteObject(bitmap);
 
-  std::vector<char> inputBytes;
-  if (!readFileBytes(inputPath, inputBytes)) {
-    std::cerr << "Thumbnail stream error: failed to read input file\n";
-    return 1;
-  }
-
-  HGLOBAL global = GlobalAlloc(GMEM_MOVEABLE, inputBytes.size());
-  if (global == nullptr) {
-    std::cerr << "Thumbnail stream error: GlobalAlloc failed\n";
-    return 1;
-  }
-  void* globalData = GlobalLock(global);
-  if (globalData == nullptr) {
-    GlobalFree(global);
-    std::cerr << "Thumbnail stream error: GlobalLock failed\n";
-    return 1;
-  }
-  if (!inputBytes.empty()) {
-    std::memcpy(globalData, inputBytes.data(), inputBytes.size());
-  }
-  GlobalUnlock(global);
-
-  IStream* stream = nullptr;
-  hr = CreateStreamOnHGlobal(global, TRUE, &stream);
+  Microsoft::WRL::ComPtr<IStream> stream;
+  hr = SHCreateStreamOnFileW(inputPath.c_str(), STGM_READ | STGM_SHARE_DENY_NONE, &stream);
   if (FAILED(hr)) {
-    GlobalFree(global);
-    std::cerr << "Thumbnail stream error: CreateStreamOnHGlobal failed\n";
+    std::cerr << "Thumbnail stream error: failed to open input file\n";
     return 1;
   }
-
   wpv::shell::ThumbnailProvider streamProvider;
-  hr = streamProvider.Initialize(stream, STGM_READ);
-  stream->Release();
+  hr = streamProvider.Initialize(stream.Get(), STGM_READ);
   if (FAILED(hr)) {
     std::cerr << "Thumbnail stream initialize error: 0x" << std::hex << static_cast<unsigned long>(hr) << "\n";
     return 1;
